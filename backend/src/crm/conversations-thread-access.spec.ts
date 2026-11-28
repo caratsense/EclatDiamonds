@@ -126,6 +126,14 @@ function capturingPrisma() {
         return { id: 'found' };
       },
     },
+    /*
+     * The switcher's own row. The branch clause asks whether the picked store
+     * is a trading shop or a non-trading location like head office, because the
+     * two mean different things in a customer inbox. Every store these tests
+     * pick is a shop; the head-office rule is pinned in
+     * conversations-store-filter.spec.ts, where the stub answers otherwise.
+     */
+    store: { findFirst: async () => ({ attendanceOnly: false }) },
   };
   return { prisma, wheres };
 }

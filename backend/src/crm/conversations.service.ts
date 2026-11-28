@@ -1819,11 +1819,11 @@ export class ConversationsService {
    * Returns an array so an absent branch adds nothing at all rather than a
    * clause that matches everything.
    */
-  private branchClause(
+  private async branchClause(
     user: AuthUser,
     requestedStoreId?: string,
     unbranched = false,
-  ): Prisma.ConversationWhereInput[] {
+  ): Promise<Prisma.ConversationWhereInput[]> {
     if (unbranched) {
       if (user.role !== 'head_office') {
         throw new ForbiddenException(
@@ -1834,6 +1834,44 @@ export class ConversationsService {
     }
     if (!requestedStoreId || requestedStoreId === 'all') return [];
     this.scope.assertStoreAllowed(user, requestedStoreId);
+
+    /*
+     * HEAD OFFICE IS NOT A SHOP, SO ITS INBOX IS THE ONES NO SHOP OWNS.
+     *
+     * "Head Office" is an ordinary row in the store switcher sitting beside the
+     * thirteen branches, and `attendanceOnly` is what separates it from them:
+     * staff clock in there, nobody sells there. So no customer conversation is
+     * ever filed AT it, and reading this as a plain branch filter returns an
+     * empty inbox — which is exactly what happened the day a branch filter
+     * started meaning strictly that branch (client, 28 Nov: "in head office I
+     * cannot see anything").
+     *
+     * Before that it worked by accident: every branch admitted `storeId: null`
+     * alongside itself, so head office picked up the unrouted threads the same
+     * way Bandra wrongly did.
+     *
+     * The client's own rule is the right one and it is narrower than the
+     * accident: "if some customer has no store, or is not identified for any
+     * store, it should come to head office directly." So a non-trading location
+     * is the home of the threads that belong to no branch, and a shop is only
+     * ever itself.
+     *
+     * Still an OR rather than just `null`, because a thread CAN be assigned to
+     * head office deliberately — a transfer, or an import — and hiding those
+     * from the only screen that can act on them would be the previous bug
+     * pointed the other way.
+     *
+     * No leak downward: `visibility()` for everyone below head office is a
+     * positive `storeId IN (...)`, which never matches null, so the OR collapses
+     * to their own store before it reaches the database.
+     */
+    const store = await this.prisma.store.findFirst({
+      where: { id: requestedStoreId, organisationId: user.organisationId },
+      select: { attendanceOnly: true },
+    });
+    if (store?.attendanceOnly) {
+      return [{ OR: [{ storeId: null }, { storeId: requestedStoreId }] }];
+    }
     return [{ storeId: requestedStoreId }];
   }
 
@@ -1937,7 +1975,7 @@ export class ConversationsService {
   }
 
   async queueCounts(user: AuthUser, requestedStoreId?: string): Promise<Record<string, number>> {
-    const branch = this.branchClause(user, requestedStoreId);
+    const branch = await this.branchClause(user, requestedStoreId);
     const scoped = (
       extra: Prisma.ConversationWhereInput,
       terms: Prisma.ConversationWhereInput[] = branch,
@@ -2072,7 +2110,7 @@ export class ConversationsService {
     // A requested store is INTERSECTED with the caller's own scope, never
     // substituted for it — a filter must not become a way to read another
     // store's inbox.
-    const branch = this.branchClause(user, opts.storeId, opts.unbranched);
+    const branch = await this.branchClause(user, opts.storeId, opts.unbranched);
     if (opts.nonAd && user.role !== 'head_office') {
       throw new ForbiddenException('Only head office can read conversations no ad brought in.');
     }

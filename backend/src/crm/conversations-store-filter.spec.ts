@@ -43,11 +43,24 @@ function capturingPrisma() {
         return 0;
       },
     },
+    /*
+     * The switcher's own row. `attendanceOnly` is what tells head office from a
+     * shop, and the clause asks for it — so the stub has to answer, and the
+     * tests below set it per case.
+     */
+    store: {
+      findFirst: async ({ where }: { where: { id?: string } }) => ({
+        attendanceOnly: where.id === HEAD_OFFICE,
+      }),
+    },
     // queueCounts batches its counts; the stub just runs them.
     $transaction: (ops: Promise<number>[]) => Promise.all(ops),
   };
   return { prisma, wheres };
 }
+
+/** The tenant's non-trading location: staff clock in, nobody sells. */
+const HEAD_OFFICE = 'head-office';
 
 const scope = new StoreScopeService(undefined as never);
 
@@ -57,7 +70,7 @@ const headOffice: AuthUser = {
   email: 'ayushi@example.com',
   role: 'head_office',
   organisationId: 'org_eclat',
-  storeIds: ['mumbai-bandra', 'mumbai-borivali'],
+  storeIds: ['mumbai-bandra', 'mumbai-borivali', HEAD_OFFICE],
   allStores: true,
 };
 
@@ -70,7 +83,9 @@ const headOffice: AuthUser = {
  */
 function branchTerms(where: Prisma.ConversationWhereInput) {
   const and = (where.AND ?? []) as Prisma.ConversationWhereInput[];
-  return and.filter((term) => 'storeId' in term && !('audience' in term));
+  return and.filter(
+    (term) => !('audience' in term) && ('storeId' in term || 'OR' in term),
+  );
 }
 
 describe('the inbox narrows to the branch in the top bar', () => {
@@ -149,6 +164,60 @@ describe('the threads that belong to no branch are still reachable', () => {
     await expect(
       inbox(prisma, scope).list(manager, { storeId: 'mumbai-bandra', unbranched: true }),
     ).rejects.toThrow(ForbiddenException);
+  });
+});
+
+describe('head office is where a thread with no branch lands', () => {
+  /*
+   * The client's own rule, 28 Nov: "if some customer has no store, or is not
+   * identified for any store, it should come to head office directly." Head
+   * Office is a row in the same switcher as the shops and is told apart from
+   * them by `attendanceOnly` — staff clock in, nobody sells — so a customer
+   * thread is never filed at it and reading it as a plain branch returns an
+   * empty inbox. That is what happened the day a branch filter started meaning
+   * strictly that branch.
+   */
+  it('shows the unrouted threads when head office is picked in the top bar', async () => {
+    const { prisma, wheres } = capturingPrisma();
+    await inbox(prisma, scope).list(headOffice, { storeId: HEAD_OFFICE });
+    const [term] = branchTerms(wheres[0]);
+    expect(term).toEqual({ OR: [{ storeId: null }, { storeId: HEAD_OFFICE }] });
+  });
+
+  it('keeps the ones deliberately assigned to head office as well', async () => {
+    // A transfer or an import can put a thread there on purpose, and hiding
+    // those from the only screen that can act on them would be the old bug
+    // pointed the other way.
+    const { prisma, wheres } = capturingPrisma();
+    await inbox(prisma, scope).list(headOffice, { storeId: HEAD_OFFICE });
+    const [term] = branchTerms(wheres[0]);
+    const arms = (term as { OR: { storeId: string | null }[] }).OR;
+    expect(arms).toContainEqual({ storeId: HEAD_OFFICE });
+  });
+
+  it('leaves a trading branch meaning strictly itself', async () => {
+    const { prisma, wheres } = capturingPrisma();
+    await inbox(prisma, scope).list(headOffice, { storeId: 'mumbai-bandra' });
+    expect(branchTerms(wheres[0])).toEqual([{ storeId: 'mumbai-bandra' }]);
+  });
+
+  it('counts the badges over the same threads the list shows', async () => {
+    // A head-office badge reading zero above a list full of unrouted threads
+    // is the screen contradicting itself.
+    const { prisma, wheres } = capturingPrisma();
+    await inbox(prisma, scope).queueCounts(headOffice, HEAD_OFFICE);
+    const terms = wheres.map((w) => branchTerms(w)[0]).filter(Boolean);
+    const headOfficeTerm = { OR: [{ storeId: null }, { storeId: HEAD_OFFICE }] };
+    expect(terms).toContainEqual(headOfficeTerm);
+    /*
+     * Every count uses that same term but one: the unbranched queue is counted
+     * OUTSIDE the picked branch on purpose, so its badge is never a guaranteed
+     * zero. Allowing exactly those two shapes and nothing else is what pins
+     * both rules at once.
+     */
+    for (const term of terms) {
+      expect([headOfficeTerm, { storeId: null }]).toContainEqual(term);
+    }
   });
 });
 
