@@ -1,15 +1,21 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  callAttemptsLine,
   callDate,
   callDateIsStated,
   dateForInput,
   describeDirection,
   isFutureCallDate,
+  isNextCallDateAllowed,
   lastSpokeLine,
+  NEXT_CALL_HORIZON_DAYS,
+  nextCallWindow,
   occurredAtForEdit,
+  outcomeBooksNextCall,
   sortByCallDate,
   splitCalls,
+  SUGGESTED_DISPOSITIONS,
   todayForInput,
 } from "@/components/crm/callings-section";
 import type { CustomerNote, LastCall } from "@/lib/queries/crm";
@@ -255,5 +261,127 @@ describe('the summary card\'s "when did we last speak to them"', () => {
   /** A blank, not a zero and not "N/A": nobody has logged a call. */
   it("is honest about never having spoken to them", () => {
     expect(lastSpokeLine(null, opts)).toBe("No call logged");
+  });
+});
+
+/**
+ * THE CHIPS, AND THE ONE THAT DID NOT RECONCILE.
+ *
+ * The dialog shipped `["Connected", "No answer", "Switched off", "Call back
+ * later"]`. Three of those are a known outcome's value or label and reconciled;
+ * the fourth — the commonest follow-up outcome on this screen — matched nothing,
+ * so a caller who rang somebody three times, spoke every time and tapped it
+ * every time produced "3 attempts, outcome not recorded" and a BLANK in the
+ * export's Calls connected column.
+ *
+ * The chips are now the canonical labels, which is what stops the next one
+ * needing an alias. These assertions are the client half of that guard: the
+ * server's `call-note.spec.ts` asserts every label still reconciles, and this
+ * asserts the list offered here is still that list, with the next-call default
+ * each chip carries stated chip by chip. Adding a chip fails here until somebody
+ * decides what its tick does.
+ */
+describe("the outcomes offered as one tap", () => {
+  it("offers the canonical labels, and a decided next-call tick for each", () => {
+    expect(SUGGESTED_DISPOSITIONS.map((chip) => [chip, outcomeBooksNextCall(chip)])).toEqual([
+      // Spoke to them and the matter is closed.
+      ["Spoke to them", false],
+      // Could not reach them: the attempt is still owed.
+      ["No answer", true],
+      ["Switched off", true],
+      // They answered and asked to be rung again.
+      ["Asked to call back", true],
+    ]);
+  });
+
+  /** The spelling two months of rows are stored under still has to work. */
+  it("still ticks for the outcome this screen used to offer", () => {
+    expect(outcomeBooksNextCall("Call back later")).toBe(true);
+    expect(outcomeBooksNextCall("call back later")).toBe(true);
+    // And the queue's stored values, which the same box can be typed with.
+    expect(outcomeBooksNextCall("no_answer")).toBe(true);
+    expect(outcomeBooksNextCall("switched_off")).toBe(true);
+    expect(outcomeBooksNextCall("callback")).toBe(true);
+    expect(outcomeBooksNextCall("connected")).toBe(false);
+  });
+
+  /*
+   * An outcome in the tenant's own words gets NO default, exactly as the
+   * server's `outcomeBooksNextCall` returns false for a word it cannot read.
+   * Guessing a follow-up off "came in to collect" would tick a box she did not
+   * tick, and a date she never picked is the one thing that must never be sent.
+   */
+  it("guesses nothing from a word it cannot read", () => {
+    expect(outcomeBooksNextCall("Came in to collect the resized band")).toBe(false);
+    expect(outcomeBooksNextCall("")).toBe(false);
+    expect(outcomeBooksNextCall(null)).toBe(false);
+    expect(outcomeBooksNextCall(undefined)).toBe(false);
+  });
+});
+
+/**
+ * The day a next call may be booked for — the mirror of the stated-call rule
+ * above, and of `isNextCallDateAllowed` on the server. Restated here only so the
+ * picker cannot offer a day the server will refuse, and so Save can say why it
+ * is waiting instead of posting into a 400.
+ */
+describe("the window the next call may be booked in", () => {
+  const opts = { now: new Date("2026-12-03T06:30:00Z"), timeZone: "Asia/Kolkata" };
+
+  it("opens today at the branch and runs two years out", () => {
+    expect(nextCallWindow(opts)).toEqual({ min: "2026-12-03", max: "2028-12-02" });
+    expect(NEXT_CALL_HORIZON_DAYS).toBe(730);
+  });
+
+  /*
+   * TODAY IS ALLOWED, AND BEFORE HALF PAST FIVE TOO.
+   *
+   * "Ring her again this evening" is a real instruction and a follow-up due
+   * today is precisely what the Calls Due queue is for. `00:10` IST is the hole
+   * a clock comparison would fall into: 2026-12-02T18:40Z is still the 3rd at
+   * the branch, and a UTC instant check would refuse the branch's own today.
+   */
+  it("allows today, including before dawn at the branch", () => {
+    expect(isNextCallDateAllowed("2026-12-03", opts)).toBe(true);
+    expect(
+      isNextCallDateAllowed("2026-12-03", {
+        now: new Date("2026-12-02T18:40:00Z"),
+        timeZone: "Asia/Kolkata",
+      }),
+    ).toBe(true);
+  });
+
+  it("refuses a day that has already ended, and the year-box typo", () => {
+    expect(isNextCallDateAllowed("2026-12-02", opts)).toBe(false);
+    // `2206` for `2026` — a follow-up a hundred and eighty years out, which no
+    // queue will ever surface and nobody will ever find.
+    expect(isNextCallDateAllowed("2206-12-03", opts)).toBe(false);
+    // Nothing picked is not a day: the form waits rather than filling one in.
+    expect(isNextCallDateAllowed("", opts)).toBe(false);
+  });
+});
+
+/**
+ * "3 attempts, never connected" — rendered, never recomposed.
+ *
+ * The payload carries the three numbers beside the sentence and this is the one
+ * place that refuses to build a second sentence out of them: the wording is a
+ * measurement with a rule behind it ("never connected" only when every attempt
+ * recorded an outcome), and a client that re-derived it would disagree with the
+ * card above it the first time that rule was refined.
+ */
+describe("the call-attempts line", () => {
+  it("renders the server's own sentence", () => {
+    expect(
+      callAttemptsLine({ attempts: 4, connected: 2, outcomeStated: 4, summary: "Spoke twice in 4 attempts" }),
+    ).toBe("Spoke twice in 4 attempts");
+  });
+
+  /** A blank, not a zero: nobody has rung them, and "0 attempts" reads as a count. */
+  it("is blank when nobody has ever rung them", () => {
+    expect(callAttemptsLine(null)).toBe("");
+    expect(callAttemptsLine(undefined)).toBe("");
+    // And blank when the server declined to word it, rather than wording it here.
+    expect(callAttemptsLine({ attempts: 3, connected: 0, outcomeStated: 0, summary: null })).toBe("");
   });
 });

@@ -472,6 +472,61 @@ export const CUSTOMER_EXPORT_FIELDS: readonly ExportFieldSpec[] = [
     width: 14,
   },
   {
+    field: 'lastCallDateStated',
+    label: 'Last call date stated',
+    /*
+     * The column the note above needed to be true.
+     *
+     * "Last call" was read off `CallLog.startedAt`, which `logCall` hardcodes to
+     * the moment of the write-up for a manual row — and a call note whose
+     * `occurredAt` nobody filled in is dated by when it was typed too. So the
+     * sheet has always been able to present a write-up date as a call date, and
+     * that is the ONE distinction the whole call-logging feature was built on.
+     * YES means somebody stated the day of the call; NO means the date beside it
+     * is when it was written up. Blank means there is no call to date.
+     */
+    note: 'YES when somebody stated the day of that call. NO means the Last call date is only the day it was written up. Blank if they have no logged call.',
+    width: 14,
+  },
+  {
+    field: 'lastCallOutcome',
+    label: 'Last call outcome',
+    /*
+     * The commonest result of a call is that nobody answered, and until this
+     * column existed the sheet could not tell that from a conversation: both
+     * were a date in "Last call". In the tenant's own words where they used
+     * their own words, and blank — never "Unknown" — where nobody filled the
+     * outcome box in.
+     */
+    note: 'How their most recent call went, in the words whoever logged it chose. Blank when nobody recorded an outcome.',
+    width: 18,
+  },
+  {
+    field: 'callAttempts',
+    label: 'Call attempts',
+    /*
+     * The lead-quality question in one cell: three attempts and never connected
+     * is a different lead from spoke twice and still deciding. Blank and NEVER
+     * 0 — a 0 reads as a count somebody took of a customer nobody has rung, and
+     * `customer-export-rows.spec.ts` walks the whole catalogue to catch one.
+     */
+    note: 'How many calls have been logged against them, by hand or through a provider. Blank when nobody has rung them — never 0.',
+    width: 12,
+  },
+  {
+    field: 'callsConnected',
+    label: 'Calls connected',
+    /*
+     * Counted off the OUTCOME, so it only ever counts calls whose outcome says
+     * a person spoke. Its own column rather than folded into the attempt count,
+     * because "3" and "3 of which 0 connected" are two facts and one number
+     * cannot carry both — and a caller who logs the call but skips the outcome
+     * box must not turn into a lead marked unreachable.
+     */
+    note: 'How many of those calls an outcome says somebody actually spoke on. Blank when nobody has rung them; 0 is a real answer here — the calls happened and none of them connected.',
+    width: 12,
+  },
+  {
     field: 'messageCount',
     label: 'Messages',
     note: 'How many messages their threads hold, both directions. Blank when they have no thread at all.',
@@ -712,6 +767,35 @@ export const DEFAULT_CUSTOMER_FORMAT: readonly ExportColumnFormat[] = [
   { field: 'purchased', header: 'Bill on record' },
   { field: 'salesValue', header: 'Value of purchase' },
   { field: 'nextFollowUp', header: 'Next follow-up' },
+  /*
+   * THE CALLING COLUMNS, APPENDED.
+   *
+   * Appended and not slotted in beside "Last contact", for the reason the first
+   * seven carry their own test: a tenant with a formula pointing at column J
+   * must still find "Bill on record" there tomorrow. Everything new goes on the
+   * end, where nothing can have a reference to it yet.
+   *
+   * Five columns rather than the three asked for, because three of them would
+   * have been dishonest on their own:
+   *
+   *   - "Last call" is a date, and for a manually logged call it may be the day
+   *     it was WRITTEN UP rather than the day of the call. So the stated flag
+   *     comes with it or neither comes at all — that distinction is the whole
+   *     basis of call logging, and a sheet that silently drops it presents an
+   *     inferred date as a measured one on somebody else's desk.
+   *   - "Call attempts" on its own cannot answer the question it is here for.
+   *     "3" is both "three attempts, never connected" and "spoke three times",
+   *     which are the two opposite leads head office is trying to tell apart.
+   *     "Calls connected" is the second number that makes the first one mean
+   *     something, and it is a second column rather than a cleverer single one
+   *     for the same reason `CallAttempts` keeps three numbers: a derived score
+   *     would be a figure nobody could reconcile against either screen.
+   */
+  { field: 'lastCallAt', header: 'Last call' },
+  { field: 'lastCallDateStated', header: 'Last call date stated' },
+  { field: 'lastCallOutcome', header: 'Last call outcome' },
+  { field: 'callAttempts', header: 'Call attempts' },
+  { field: 'callsConnected', header: 'Calls connected' },
 ];
 
 /**

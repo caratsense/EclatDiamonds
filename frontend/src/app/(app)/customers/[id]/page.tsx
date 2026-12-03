@@ -42,7 +42,7 @@ import { DeleteContactButton } from "@/components/crm/delete-contact-button";
 import { RequestDeletionButton } from "@/components/crm/request-deletion-button";
 import { PartyTagsField } from "@/components/crm/lead-tags-field";
 import { QualificationPanel } from "@/components/crm/qualification-panel";
-import { CallingsCard, lastSpokeLine } from "@/components/crm/callings-section";
+import { CallingsCard, callAttemptsLine, lastSpokeLine } from "@/components/crm/callings-section";
 import { formatINR } from "@/lib/format";
 
 /**
@@ -263,6 +263,18 @@ export default function Customer360Page({
             value={lastSpokeLine(summary.lastCall)}
             hint={summary.lastCall?.text}
           />
+          {/*
+            "…and how did it go?" — the half of the same question a date cannot
+            answer. "3 attempts, never connected" is a different lead from "spoke
+            twice, still deciding", and until this was here the card showed one
+            date for both of them.
+
+            The sentence is rendered exactly as the server wrote it and never
+            recomposed from the three numbers beside it — see `callAttemptsLine`.
+            Blank when nobody has ever rung them: a zero here would read as a
+            count somebody took.
+          */}
+          <Stat label="Call attempts" value={callAttemptsLine(summary.callAttempts)} />
           <p className="col-span-full text-xs text-muted-foreground">{summary.scopeNote}</p>
         </CardContent>
       </Card>

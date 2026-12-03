@@ -19,6 +19,8 @@ import {
   CALL_DATE_FLOOR,
   CALL_DIRECTIONS,
   CALL_NOTE_KIND,
+  NEXT_CALL_HORIZON_DAYS,
+  isNextCallDateAllowed,
   isStatedCallDateAllowed,
 } from '../call-note';
 
@@ -311,6 +313,37 @@ function IsNotFutureDate(options?: ValidationOptions) {
 }
 
 /**
+ * The day a NEXT call is booked for is one somebody could still make it on.
+ *
+ * The mirror of `IsNotFutureDate` above, and it has to be its own decorator
+ * rather than a reuse: a call that has happened may not be dated tomorrow, and
+ * a call that is owed may not be dated yesterday. Booking one into the past
+ * creates a task born overdue — it arrives in the Calls Due queue already red,
+ * under a heading the caller never asked for — and booking one two centuries
+ * out (`2206` for `2026`, one keystroke) creates a task no queue will ever
+ * surface and nobody will ever find. See `isNextCallDateAllowed`.
+ */
+function IsBookableDate(options?: ValidationOptions) {
+  return function (object: object, propertyName: string) {
+    registerDecorator({
+      name: 'isBookableDate',
+      target: object.constructor,
+      propertyName,
+      options: {
+        message: `must be today or a day within the next ${NEXT_CALL_HORIZON_DAYS} days`,
+        ...options,
+      },
+      validator: {
+        validate(value: unknown) {
+          if (typeof value !== 'string') return false;
+          return isNextCallDateAllowed(new Date(value), new Date());
+        },
+      },
+    });
+  };
+}
+
+/**
  * Call fields belong to a call.
  *
  * A direction on a WhatsApp note or a disposition on a visit would be a column
@@ -387,6 +420,41 @@ export class CreateCustomerNoteDto {
   @MaxLength(60)
   @OnlyOnCallKind()
   callDisposition?: string;
+
+  /**
+   * Book the next call, in the same gesture. `YYYY-MM-DD`, and opt-in.
+   *
+   * ## Why this is on the note and not a second request
+   *
+   * "I rang her, she asked me to try again Thursday" is ONE decision. Split
+   * across two requests it is a decision an agent can make and then fail to
+   * record — which is exactly how a follow-up queue rots, and is the reason
+   * `CallingService.logCall` already takes the task's own next step in the same
+   * body. The customer screen had no equivalent at all: a call logged there
+   * created nothing, so the loop ended at the record.
+   *
+   * ## Why it may never be inferred
+   *
+   * Absent means "no next call was booked", and it has to keep meaning that. A
+   * default date applied server-side would put a task into somebody's Calls Due
+   * queue that nobody asked for, and the agent who logged the call would never
+   * see it. The server books only what it was sent.
+   *
+   * The form is the "Book the next call" block at the foot of the Callings
+   * dialog (`frontend/src/components/crm/callings-section.tsx`). Its tick starts
+   * ON for the outcomes that usually owe one — the client-side mirror of
+   * `outcomeBooksNextCall`, which exists because the tick has to move the
+   * instant a chip is tapped — and the person can untick it. The DATE box opens
+   * EMPTY and Save waits with a reason until she picks a day: a default of
+   * "tomorrow" would be an interval, and an outcome-to-interval table is
+   * per-tenant configuration (see `CallOutcome.booksNextCall`). So the tick is a
+   * question and this field only ever carries her answer.
+   */
+  @IsOptional()
+  @IsISO8601()
+  @IsBookableDate()
+  @OnlyOnCallKind()
+  nextCallOn?: string;
 }
 
 /**

@@ -1,6 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { api } from "@/lib/api";
+// One definition of the attempt tally, shared with the customer screen: two
+// copies of this shape would be two places to forget a field.
+import type { CallAttempts } from "@/lib/queries/crm";
 
 /**
  * The calling / follow-up workspace.
@@ -107,6 +110,17 @@ export interface CallingWorkspace {
     lastVisitAt: string | null;
     lastVisitStore: { id: string; name: string } | null;
     lastAttendedBy: { id: string; name: string } | null;
+    /**
+     * How many times anybody has rung this customer, and how often they were
+     * reached — the same figure the customer screen shows, off the same
+     * `callAttemptsForParty`, so the queue and the record cannot disagree.
+     *
+     * Declared here rather than cast at the point of use: the server has always
+     * sent it, and a payload field missing from the type is a field the next
+     * reader does not know exists. `null` when nobody has rung yet, which is
+     * not the same as nobody answering.
+     */
+    callAttempts: CallAttempts | null;
   } | null;
   lead: {
     id: string;

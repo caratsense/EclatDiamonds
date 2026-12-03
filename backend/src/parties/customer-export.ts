@@ -2,6 +2,13 @@ import { Prisma, PrismaClient } from '@prisma/client';
 
 import { CUSTOMER_EXPORT_FIELDS } from '../common/export-formats';
 import { zonedParts } from '../common/tz.util';
+import {
+  CALL_NOTE_KIND,
+  type CallAttempts,
+  describeCallOutcome,
+  effectiveNoteDate,
+  outcomeConnected,
+} from '../crm/call-note';
 
 /**
  * What goes in each cell of the Customers sheet, and the batched reads behind
@@ -113,7 +120,33 @@ export interface CustomerSignals {
      */
     wroteAgain: boolean;
   };
+  /**
+   * The date of their most recent call, over BOTH call records.
+   *
+   * It used to be `MAX(CallLog.startedAt)` alone, which missed every call a
+   * salesperson logged on the customer screen — while the column's own
+   * catalogue note promised "including ones a salesperson dialled from their
+   * own handset and logged afterwards". That promise was false for exactly the
+   * calls it named: the manual path writes a `LeadNote`, deliberately (see
+   * `call-note.ts`), and this read only the telephony table.
+   */
   lastCallAt?: Date | null;
+  /**
+   * Whether somebody STATED the day of that call, or it is only the day it was
+   * written up.
+   *
+   * `false` is a real answer and the one that matters: a manually logged call
+   * with no stated date, and a `CallLog` row with `provider: 'manual'` (whose
+   * `startedAt` is hardcoded to the moment of the write-up), are both dated by
+   * when somebody typed them. Presenting either as the day of the call is the
+   * one thing the whole feature exists not to do, and a spreadsheet on
+   * somebody else's desk is where it would never be caught.
+   */
+  lastCallStated?: boolean;
+  /** How that call went, as stored. Null when nobody recorded an outcome. */
+  lastCallOutcome?: string | null;
+  /** How many times they have been tried, and how many of those connected. */
+  callAttempts?: CallAttempts;
   visit?: VisitFacts;
   /** true if ANY visit said yes, false only if every answer was no, null if none answered. */
   googleReview?: boolean | null;
@@ -166,6 +199,27 @@ function calendarDay(d: Date | null | undefined): string {
 export function googleReviewCell(answer: boolean | null | undefined): string {
   if (answer == null) return '';
   return answer ? 'YES' : 'NO';
+}
+
+/**
+ * Was the day of the last call STATED, or only inferred from when it was typed?
+ *
+ * Three states, like `googleReviewCell` above, and the third one is why this is
+ * a function: blank means there is no logged call to date at all, and must not
+ * be read as NO. A NO is a claim about a call that exists.
+ *
+ * `undefined` for `stated` against a real date is treated as NO rather than
+ * blank — on purpose. It can only happen if a new signal source arrives that
+ * does not say which it is, and in that case the honest answer is "we cannot
+ * tell you this was the day of the call", which is what NO means here. The
+ * alternative is a blank that a reader takes for "no call", beside a date.
+ */
+export function callDateStatedCell(
+  lastCallAt: Date | null | undefined,
+  stated: boolean | undefined,
+): string {
+  if (!lastCallAt) return '';
+  return stated ? 'YES' : 'NO';
 }
 
 /**
@@ -246,6 +300,43 @@ export function customerRow(
     lastMessageAt: dayIn(conversation?.lastMessageAt, tz),
     lastInboundAt: dayIn(conversation?.lastInboundAt, tz),
     lastCallAt: dayIn(signals.lastCallAt, tz),
+    /*
+     * YES / NO / blank, exactly like `googleReviewCell` and for the same reason:
+     * three states, kept as three. NO is a real and important answer here — it
+     * says the date in the cell to the left is when the call was written up,
+     * not when it was made.
+     */
+    lastCallDateStated: callDateStatedCell(signals.lastCallAt, signals.lastCallStated),
+    /*
+     * In words, so the sheet reads "No answer" rather than "no_answer", and in
+     * the tenant's own words where they used their own. Blank, never "Unknown":
+     * nobody recorded an outcome is not an outcome.
+     */
+    lastCallOutcome: describeCallOutcome(signals.lastCallOutcome) ?? '',
+    /*
+     * Blank and never 0.
+     *
+     * A 0 says we counted their calls and there were none, which is the one
+     * thing this cell can never prove: a call made from a handset and never
+     * written up leaves no row anywhere. Blank says nobody has logged a call,
+     * which is what is actually known.
+     */
+    callAttempts: signals.callAttempts?.attempts || '',
+    /*
+     * 0 IS a real answer here, and the only column in this sheet where a zero
+     * is written on purpose. "3 attempts, 0 connected" is the lead head office
+     * is looking for; a blank in this cell beside a 3 in the one before it
+     * would read as "we did not count", which would hide exactly that lead.
+     *
+     * It is still blank when nobody has rung them (there is nothing to count)
+     * and blank when NO attempt recorded an outcome we can read — because then
+     * "0 connected" would be a measurement made out of an empty box. See
+     * `CallAttempts.outcomeStated`.
+     */
+    callsConnected:
+      signals.callAttempts && signals.callAttempts.outcomeStated > 0
+        ? signals.callAttempts.connected
+        : '',
     // Blank rather than 0 when there is no thread at all: a 0 would read as a
     // thread we had counted and found empty, which cannot happen.
     messageCount: conversation ? conversation.messages : '',
@@ -346,7 +437,14 @@ const NEEDS: Record<string, readonly string[]> = {
   sales: ['purchased', 'salesCount', 'salesValue', 'lastSaleAt'],
   conversation: ['lastContactAt', 'lastMessageAt', 'lastInboundAt', 'messageCount', 'wroteAgain'],
   messages: ['messageCount', 'wroteAgain'],
-  calls: ['lastContactAt', 'lastCallAt'],
+  calls: [
+    'lastContactAt',
+    'lastCallAt',
+    'lastCallDateStated',
+    'lastCallOutcome',
+    'callAttempts',
+    'callsConnected',
+  ],
   visit: [
     'customerType', 'storeVisited', 'salesperson', 'lastVisitAt', 'visitPurpose', 'visitSource',
     'occasion', 'productCategory', 'budgetRange', 'visitOutcomePurchased', 'nonPurchaseReason',
@@ -385,7 +483,7 @@ export const CUSTOMER_ROW_FIELDS: ReadonlySet<string> = new Set(ON_THE_PARTY_ROW
 /** The tables the gather below reads. Narrowed so the spec can hand it a double. */
 export type SignalReader = Pick<
   PrismaClient,
-  | 'sale' | 'conversation' | 'message' | 'callLog' | 'checkIn' | 'leadFollowUp'
+  | 'sale' | 'conversation' | 'message' | 'callLog' | 'leadNote' | 'checkIn' | 'leadFollowUp'
   | 'lead' | 'npsResponse' | 'npsFollowup' | 'schemeMember' | 'partyTagAssignment'
   // The latest visit is `DISTINCT ON`, which Prisma's query builder has no
   // spelling for. See the `visit` group below for why it has to be raw.
@@ -579,14 +677,134 @@ export async function gatherCustomerSignals(
   if (wants('calls')) {
     queue(async () => {
       for (const ids of batches) {
-        const rows = await prisma.callLog.groupBy({
-          by: ['partyId'],
-          where: { organisationId, partyId: { in: [...ids] } },
-          _max: { startedAt: true },
-        });
-        for (const row of rows) {
-          if (!row.partyId) continue;
-          slot(signals, row.partyId).lastCallAt = row._max.startedAt ?? null;
+        /*
+         * BOTH CALL RECORDS, AND WHY THIS IS ROWS AND NOT AN AGGREGATE.
+         *
+         * It was `callLog.groupBy({ _max: startedAt })` — one aggregate, and
+         * wrong in two ways. It missed every call logged on the customer screen
+         * (a `LeadNote` of kind 'call'; `call-note.ts` records why the manual
+         * path deliberately writes no `CallLog`), so the column's own catalogue
+         * note promised handset-dialled calls it could not see. And a `_max`
+         * cannot carry the OUTCOME of the call it found, which is the column
+         * head office actually needs: a date tells "No answer" and "Spoke to
+         * her for twenty minutes" apart not at all.
+         *
+         * So four scalar columns per call row are fetched and folded here. That
+         * is the pattern the `visit` group below was rewritten AWAY from, and
+         * the objection there does not apply: that one transferred every
+         * check-in of every customer WITH its `metadata` JSON and two joined
+         * tables, to keep one row in a hundred. These rows are four scalars
+         * with no JSON and no joins, and a jewellery customer has a handful of
+         * calls, not a check-in history. If a tenant ever runs real telephony at
+         * volume — hundreds of calls per customer — the fix is the same
+         * `DISTINCT ON` the visit group uses, over a UNION of the two tables.
+         *
+         * The two statements run together because they write the same disjoint
+         * slot and neither depends on the other.
+         */
+        const [notes, logs] = await Promise.all([
+          prisma.leadNote.findMany({
+            /*
+             * By customer OR by one of their leads, which is the same reach
+             * `Customer360Service.lastCallFor` uses. A call logged against an
+             * enquiry carries `leadId` and no `partyId`, so a plain `partyId`
+             * filter would make the sheet and the customer screen give two
+             * different answers to "when did we last speak to them".
+             */
+            where: {
+              organisationId,
+              kind: CALL_NOTE_KIND,
+              OR: [{ partyId: { in: [...ids] } }, { lead: { partyId: { in: [...ids] } } }],
+            },
+            select: {
+              partyId: true,
+              createdAt: true,
+              occurredAt: true,
+              callDisposition: true,
+              lead: { select: { partyId: true } },
+            },
+          }),
+          prisma.callLog.findMany({
+            /*
+             * Organisation and party, matching the note half above — and now
+             * matching both screens too. `callAttemptsForParty` (crm/call-attempts.ts)
+             * was made to count the same way for the same reason this gather
+             * does: an attempt is a party-level fact, the role filter belongs at
+             * the gate that chose these ids, and a sheet whose "Call attempts"
+             * disagreed with the customer card was one of three numbers for one
+             * question.
+             */
+            where: { organisationId, partyId: { in: [...ids] } },
+            select: {
+              partyId: true,
+              startedAt: true,
+              provider: true,
+              disposition: true,
+            },
+          }),
+        ]);
+
+        /** One call, reduced to the four things every column here needs. */
+        type Attempt = {
+          partyId: string;
+          at: Date;
+          /** Did somebody state the DAY of the call, or is this the write-up? */
+          stated: boolean;
+          outcome: string | null;
+        };
+
+        const attempts: Attempt[] = [];
+        for (const n of notes) {
+          const partyId = n.partyId ?? n.lead?.partyId;
+          if (!partyId) continue;
+          attempts.push({
+            partyId,
+            at: effectiveNoteDate(n),
+            // NULL `occurredAt` means nobody stated a date — true of every note
+            // written before the column existed — so the row is dated by when
+            // it was typed and says so.
+            stated: n.occurredAt != null,
+            outcome: n.callDisposition,
+          });
+        }
+        for (const c of logs) {
+          if (!c.partyId) continue;
+          attempts.push({
+            partyId: c.partyId,
+            at: c.startedAt,
+            /*
+             * `logCall` hardcodes `startedAt: new Date()` for a manual row, so
+             * a 'manual' provider's "call time" IS the moment of the write-up —
+             * the same inferred date the note path keeps separate. A provider's
+             * row came off the network and is measured.
+             */
+            stated: c.provider !== 'manual',
+            outcome: c.disposition,
+          });
+        }
+
+        for (const a of attempts) {
+          const bag = slot(signals, a.partyId);
+          const tally: CallAttempts =
+            bag.callAttempts ?? (bag.callAttempts = { attempts: 0, connected: 0, outcomeStated: 0 });
+          tally.attempts += 1;
+          // `undefined` for an outcome nobody recorded AND for one in the
+          // tenant's own words: neither is evidence either way, so neither
+          // counts as stated. See `outcomeConnected`.
+          const connected = outcomeConnected(a.outcome);
+          if (connected !== undefined) {
+            tally.outcomeStated += 1;
+            if (connected) tally.connected += 1;
+          }
+          // Latest wins, and the outcome and the stated flag travel WITH the
+          // date they belong to. Reading "the latest date" and "the most recent
+          // outcome" from two separate aggregates is how a sheet ends up
+          // pairing Tuesday's date with Monday's outcome.
+          if (!bag.lastCallAt || a.at > bag.lastCallAt) {
+            bag.lastCallAt = a.at;
+            bag.lastCallStated = a.stated;
+            bag.lastCallOutcome = a.outcome;
+          }
         }
       }
     });

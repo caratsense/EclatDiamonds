@@ -66,6 +66,46 @@ export interface LastCall {
   onLead: boolean;
 }
 
+/**
+ * How many times anybody has tried this customer, and how many of those were a
+ * conversation. Absent (null) when nobody has ever rung them.
+ *
+ * `summary` is the sentence — "3 attempts, never connected", "Spoke twice in 4
+ * attempts" — and it is the ONLY thing a screen should render. The three numbers
+ * are here for a screen that genuinely needs one of them on its own; building a
+ * second sentence out of them on the client would be a second measurement of the
+ * question the first one already answered, and the two would eventually disagree
+ * on the same card. The wording lives in `describeCallAttempts` on the server
+ * precisely so there is one of it.
+ */
+export interface CallAttempts {
+  /** Every logged call, both call records, both directions. */
+  attempts: number;
+  /** How many of them an outcome says a person actually spoke on. */
+  connected: number;
+  /**
+   * How many recorded an outcome that can be read at all. Below `attempts` when
+   * somebody logged a call and skipped the outcome box — which is why `summary`
+   * says "none recorded as connected" there rather than "never connected".
+   */
+  outcomeStated: number;
+  summary: string | null;
+}
+
+/**
+ * The follow-up a logged call booked, as the server reports it back.
+ *
+ * `remindsNobody` is sent on purpose and is rendered: this is a queue entry in
+ * Calls Due, not a notification. Nobody is told on the day, and a toast implying
+ * a bell that will never ring is worse than no toast.
+ */
+export interface BookedNextCall {
+  id: string;
+  dueDate: string | null;
+  title: string;
+  remindsNobody: true;
+}
+
 export interface Customer360 {
   customer: {
     id: string;
@@ -100,6 +140,15 @@ export interface Customer360 {
      * logged one, which is a real answer and not a zero.
      */
     lastCall: LastCall | null;
+    /**
+     * "…and how did it go?" — the other half of the same question, and the half
+     * a date cannot answer. "3 attempts, never connected" is a different lead
+     * from "spoke twice, still deciding".
+     *
+     * Null when nobody has logged a call at all: a blank is the honest answer
+     * and a zero would read as a count somebody took.
+     */
+    callAttempts: CallAttempts | null;
   };
   leads: {
     id: string;
@@ -369,13 +418,27 @@ export interface CustomerNoteInput {
   occurredAt?: string;
   callDirection?: string;
   callDisposition?: string;
+  /**
+   * Book the next call in the same gesture. `YYYY-MM-DD`, and OPT-IN.
+   *
+   * Omitted means "no next call was booked", and it has to keep meaning that:
+   * the server books only what it is sent and never infers a date, because a
+   * follow-up nobody asked for appears in somebody's Calls Due queue with no
+   * conversation behind it. The form's tick starts on for the outcomes that
+   * usually owe one and the person can untick it — see
+   * `outcomeBooksNextCall` in `callings-section.tsx`.
+   */
+  nextCallOn?: string;
 }
+
+/** A logged call, and the follow-up it booked if the person asked for one. */
+export type AddedCustomerNote = CustomerNote & { nextCall: BookedNextCall | null };
 
 export function useAddCustomerNote(partyId: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: async (input: CustomerNoteInput) =>
-      (await api.post<CustomerNote>(`/crm/customers/${partyId}/notes`, input)).data,
+      (await api.post<AddedCustomerNote>(`/crm/customers/${partyId}/notes`, input)).data,
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["crm", "customer-notes", partyId] });
       // The note also lands on the customer's timeline — and a logged call moves
@@ -385,6 +448,16 @@ export function useAddCustomerNote(partyId: string | null) {
       // refreshing is not enough: a call logged from the card has to appear in
       // the filter the card's own copy points at.
       void qc.invalidateQueries({ queryKey: ["crm", "customer-timeline", partyId] });
+      /*
+       * And the Calls Due queue, because a logged call may have BOOKED the next
+       * one. `bookNextCall` writes a `Task` assigned to the person who logged
+       * the call, so the row they just created is in their own queue and in its
+       * counts; without this they would have to reload the page to see the
+       * follow-up they had just been told about. Invalidated unconditionally —
+       * the call is cheap, and reading `nextCall` off the response here would
+       * mean this hook deciding what the server did rather than being told.
+       */
+      void qc.invalidateQueries({ queryKey: ["calling"] });
     },
   });
 }

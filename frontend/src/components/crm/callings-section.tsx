@@ -21,6 +21,7 @@ import {
   useCustomerNotes,
   useDeleteCustomerNote,
   useUpdateCustomerNote,
+  type CallAttempts,
   type CustomerNote,
   type LastCall,
 } from "@/lib/queries/crm";
@@ -174,8 +175,159 @@ export function lastSpokeLine(
   return lastCall.dateStated ? when : `${when} (date not stated — when it was written up)`;
 }
 
-/** The outcomes offered as one tap. Free text underneath — the words are the tenant's. */
-const SUGGESTED_DISPOSITIONS = ["Connected", "No answer", "Switched off", "Call back later"];
+/**
+ * "3 attempts, never connected" — the lead-quality line, as the server wrote it.
+ *
+ * ## Why this renders a sentence it did not compose
+ *
+ * The payload carries `attempts`, `connected` and `outcomeStated` beside the
+ * sentence, and composing a second sentence out of them here is the one thing
+ * this function exists to prevent. The wording is a MEASUREMENT with a rule
+ * behind it: "never connected" may be claimed only when every attempt recorded
+ * an outcome and none of them was a conversation, and "none recorded as
+ * connected" is the longer, true thing to say when some outcomes are missing. A
+ * client that re-derived it would be a second opinion about the same rows, and
+ * the two would disagree on the same card the first time the rule was refined —
+ * the "13 of 41 under 12 of 40" failure the Ad Analytics drill-down was stripped
+ * back to avoid. One question, one number, one place the sentence is written:
+ * `describeCallAttempts` in `backend/src/crm/call-note.ts`.
+ *
+ * Empty when nobody has ever rung them. A blank is the honest answer; "0
+ * attempts" reads as a count somebody took of a customer nobody has tried.
+ */
+export function callAttemptsLine(attempts: CallAttempts | null | undefined): string {
+  return attempts?.summary ?? "";
+}
+
+/**
+ * The outcomes offered as one tap. Free text underneath — the words are the
+ * tenant's.
+ *
+ * These are the CANONICAL LABELS from `CALL_OUTCOMES` in
+ * `backend/src/crm/call-note.ts`, and that is the fix rather than the style.
+ * This list used to read `["Connected", "No answer", "Switched off", "Call back
+ * later"]`. The first three reconciled — each is a known outcome's value or
+ * label — and the fourth, the commonest follow-up outcome on this screen, did
+ * not: the server reduced it to the key `call back later`, which matched
+ * neither `callback` nor `asked to call back`. A caller who rang somebody three
+ * times, spoke every time and tapped it every time produced "3 attempts, outcome
+ * not recorded", a 3 in the export's Call attempts column and a BLANK in Calls
+ * connected.
+ *
+ * The server now carries `call back later` as an alias so the rows already typed
+ * reconcile. Offering the label is what stops the next chip needing one.
+ *
+ * Exported so `callings-section.test.ts` can pin the chips against the
+ * next-call default each one carries, chip by chip. A chip added here without a
+ * decision in `BOOKS_NEXT_CALL` fails that test rather than shipping a tick
+ * nobody chose — and the server's own spec asserts the other half, that every
+ * canonical label still reconciles to a known outcome.
+ */
+export const SUGGESTED_DISPOSITIONS = [
+  "Spoke to them",
+  "No answer",
+  "Switched off",
+  "Asked to call back",
+];
+
+/** Whatever a person typed, reduced to the one key every spelling shares. */
+function outcomeKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[\s_-]+/g, " ");
+}
+
+/**
+ * Which outcomes start the "book the next call" tick ON.
+ *
+ * ## Why a table here and not a parse of the backend's vocabulary
+ *
+ * `outcomeBooksNextCall` already exists on the server (`call-note.ts`) and is
+ * the authority — but it is reached by a request, and this decision has to
+ * happen the instant a chip is tapped. So this is a DEFAULT FOR A CHECKBOX
+ * mirroring one boolean per outcome, deliberately kept to the handful of
+ * spellings the two screens actually store. It is not a second copy of the
+ * outcome vocabulary: there is no label, no `connected`, and nothing here is
+ * ever stored. What gets stored is the text in the box, as typed.
+ *
+ * Anything absent from the table gets `false`, which matches the server exactly:
+ * an outcome in the tenant's own words gets no default, because guessing a
+ * follow-up off a word we cannot read would book a call nobody asked for.
+ */
+const BOOKS_NEXT_CALL: Record<string, boolean> = {
+  // Spoke to them and the matter is closed — no next call implied.
+  "spoke to them": false,
+  connected: false,
+  // Could not reach them: the attempt is owed again.
+  "no answer": true,
+  "switched off": true,
+  busy: true,
+  // They answered and asked to be rung again. "call back later" is the chip this
+  // screen shipped for two months and people still type it.
+  "asked to call back": true,
+  callback: true,
+  "call back later": true,
+  "call back": true,
+  // Nothing more is owed, and booking one would be worse than not.
+  "not interested": false,
+  "wrong number": false,
+  "asked not to be contacted": false,
+  "do not contact": false,
+};
+
+/**
+ * Should the next-call tick start on for this outcome? A DEFAULT, never a rule.
+ *
+ * It only ever moves a checkbox the person can see and untick. Nothing is booked
+ * unless they also pick a day, and the server books only what it is sent — an
+ * outcome-to-interval table is per-tenant configuration, a module and not a
+ * field, which is why no date is ever defaulted here.
+ */
+export function outcomeBooksNextCall(outcome: string | null | undefined): boolean {
+  if (!outcome) return false;
+  return BOOKS_NEXT_CALL[outcomeKey(outcome)] ?? false;
+}
+
+/**
+ * The furthest ahead a next call may be booked. Two years — the server's
+ * `NEXT_CALL_HORIZON_DAYS`, mirrored here so the picker does not offer a day
+ * the server would reject.
+ *
+ * The server stays the authority and is not softened: it compares in the
+ * tenant's own timezone, this compares in the branch's, and a tenant whose
+ * branch sits a day off IST can still have an edge day refused. It arrives as a
+ * 400 that names the rule rather than as a silent drop, which is the behaviour
+ * worth keeping.
+ */
+export const NEXT_CALL_HORIZON_DAYS = 730;
+
+/**
+ * The window the next-call picker may offer: today at the branch, to two years
+ * out.
+ *
+ * Whole calendar days as `YYYY-MM-DD` strings, like `isFutureCallDate` and for
+ * the same reason — no clock arithmetic, so no 05:30 hole where "today" is
+ * refused for anybody booking before half past five in Asia/Kolkata. Today is
+ * allowed: "ring her again this evening" is a real instruction and a follow-up
+ * due today is precisely what the Calls Due queue is for.
+ *
+ * The horizon exists for the mirror-image typo of the one `CALL_DATE_FLOOR`
+ * catches: `2206` for `2026` in the year box books a follow-up a hundred and
+ * eighty years out, which no queue will ever surface and nobody will ever find.
+ */
+export function nextCallWindow(opts: BranchTimeOptions = {}): { min: string; max: string } {
+  const min = todayForInput(opts);
+  const [y, m, d] = min.split("-").map(Number);
+  // Date-only arithmetic in UTC on a value that is already the branch's own
+  // calendar day: adding days to a plain date cannot drift across a timezone.
+  const horizon = new Date(Date.UTC(y, m - 1, d + NEXT_CALL_HORIZON_DAYS));
+  return { min, max: horizon.toISOString().slice(0, 10) };
+}
+
+/** Is this a day a next call could sensibly be owed on? The server's own rule. */
+export function isNextCallDateAllowed(ymd: string, opts: BranchTimeOptions = {}): boolean {
+  if (!ymd) return false;
+  const { min, max } = nextCallWindow(opts);
+  return ymd >= min && ymd <= max;
+}
 
 /* ----------------------------------------------------------------- the list */
 
@@ -328,13 +480,46 @@ function LogCallForm({
   const [text, setText] = useState(editing?.text ?? "");
   const [direction, setDirection] = useState<string | null>(editing?.callDirection ?? null);
   const [disposition, setDisposition] = useState(editing?.callDisposition ?? "");
+  /*
+   * The next call, and why BOTH a tick and a date.
+   *
+   * The tick answers "is another call owed", which the outcome usually implies;
+   * the date answers "when", which it never does. Keeping them apart is what
+   * lets the tick carry a default without anything being inferred: the outcome
+   * moves the tick, the person moves the date, and nothing is booked until both
+   * say so. A default date — "tomorrow", "in three days" — would be an INTERVAL,
+   * and an interval is per-tenant configuration (a module, not a field: see
+   * `CallOutcome.booksNextCall` on the server). So the box opens empty and Save
+   * says why it is waiting.
+   *
+   * `nextTouched` is the same trick as `dateTouched` above: until she touches
+   * the tick it follows the outcome she taps, and the moment she does it stops
+   * arguing with her.
+   */
+  const [nextTouched, setNextTouched] = useState(false);
+  const [nextChecked, setNextChecked] = useState(false);
+  const [nextCallOn, setNextCallOn] = useState("");
 
   const add = useAddCustomerNote(partyId);
   const update = useUpdateCustomerNote(partyId);
   const saving = add.isPending || update.isPending;
 
+  /*
+   * A correction never books anything, which is why the whole next-call block is
+   * absent when editing rather than disabled. Fixing the wording of a call from
+   * last Tuesday is not a reason for a follow-up to appear in somebody's queue,
+   * and the server's edit path has no `nextCallOn` to send it to.
+   */
+  const canBookNext = !editing;
+  const bookNext =
+    canBookNext && (nextTouched ? nextChecked : outcomeBooksNextCall(disposition));
+  const nextWindow = nextCallWindow({ timeZone });
+  /** Ticked, but no day picked yet (or one the server would refuse). */
+  const nextCallIncomplete = bookNext && !isNextCallDateAllowed(nextCallOn, { timeZone });
+
   const future = isFutureCallDate(date, { timeZone });
-  const blocked = !partyId || !text.trim() || !date || future || saving;
+  const blocked =
+    !partyId || !text.trim() || !date || future || nextCallIncomplete || saving;
 
   async function save() {
     if (!partyId) return;
@@ -354,14 +539,40 @@ function LogCallForm({
         });
         toast.success("Call corrected");
       } else {
-        await add.mutateAsync({
+        const saved = await add.mutateAsync({
           text: text.trim(),
           kind: CALL_KIND,
           occurredAt: date,
           ...(direction ? { callDirection: direction } : {}),
           ...(disposition.trim() ? { callDisposition: disposition.trim() } : {}),
+          /*
+           * Sent only when the tick is on AND a day the server will accept is in
+           * the box. `blocked` already refuses the half-filled case, so this
+           * cannot quietly drop a follow-up she asked for — and an omitted field
+           * means "no next call was booked", which it has to keep meaning.
+           */
+          ...(bookNext && isNextCallDateAllowed(nextCallOn, { timeZone })
+            ? { nextCallOn }
+            : {}),
         });
-        toast.success("Call logged");
+        /*
+         * The booking is reported back from the server's own row, not from what
+         * was typed: it is the only proof the follow-up exists. And it says
+         * "nobody is reminded" out loud, because `Task` has no reminder behind
+         * it — a toast implying a bell that will never ring is worse than no
+         * toast at all.
+         */
+        if (saved.nextCall) {
+          const due =
+            daySeparator(saved.nextCall.dueDate, { timeZone }) ||
+            saved.nextCall.dueDate?.slice(0, 10) ||
+            nextCallOn;
+          toast.success(`Call logged. Next call in Calls Due on ${due}`, {
+            description: "It appears in your queue that day. Nobody is reminded.",
+          });
+        } else {
+          toast.success("Call logged");
+        }
       }
       onOpenChange(false);
     } catch (e) {
@@ -494,6 +705,77 @@ function LogCallForm({
               Required — a logged call with nothing said on it is a row nobody can act on.
             </p>
           </div>
+
+          {/*
+            THE NEXT CALL — in this dialog and not a second one.
+            "I rang her, she asked me to try again Thursday" is ONE decision.
+            Split across two gestures it is a decision somebody makes and then
+            forgets to record, which is precisely how a follow-up queue rots —
+            and the calling queue's own dialog has always taken the next step in
+            the same body. This screen had no equivalent at all: a call logged
+            here created nothing, so the loop ended at the record.
+
+            Absent entirely on a correction (`canBookNext`): fixing last
+            Tuesday's wording is not a reason for a task to appear in a queue.
+          */}
+          {canBookNext ? (
+            <div className="space-y-1 rounded-md border border-dashed border-border/70 p-2.5">
+              <label className="flex items-center gap-2 text-xs font-medium">
+                <input
+                  type="checkbox"
+                  checked={bookNext}
+                  disabled={!partyId}
+                  onChange={(e) => {
+                    setNextTouched(true);
+                    setNextChecked(e.target.checked);
+                  }}
+                />
+                Book the next call
+              </label>
+              {/* Said whether or not it is ticked, because the tick MOVES on its
+                  own when an outcome is tapped and an unexplained change is
+                  read as the form doing something behind her. */}
+              <p className="text-[10px] text-muted-foreground">
+                {outcomeBooksNextCall(disposition) && !nextTouched
+                  ? "Ticked because this outcome usually means another call is owed. Untick it if none is."
+                  : "Optional. Nothing is booked unless you tick this and pick a day."}
+              </p>
+              {bookNext ? (
+                <div className="space-y-1 pt-1">
+                  <Label className="text-xs" htmlFor="next-call-date">
+                    Day the next call is owed
+                  </Label>
+                  <Input
+                    id="next-call-date"
+                    type="date"
+                    value={nextCallOn}
+                    min={nextWindow.min}
+                    max={nextWindow.max}
+                    onChange={(e) => setNextCallOn(e.target.value)}
+                    disabled={!partyId}
+                  />
+                  {/*
+                    Empty on purpose, and Save waits rather than filling it in.
+                    A default of "tomorrow" is an INTERVAL, and an outcome-to-
+                    interval table is per-tenant configuration — so the form
+                    asks the question instead of answering it for her.
+                  */}
+                  {nextCallIncomplete ? (
+                    <p className="text-[11px] text-destructive">
+                      {nextCallOn
+                        ? "Pick a day from today onwards, within the next two years."
+                        : "Pick the day the next call is owed, or untick the box."}
+                    </p>
+                  ) : (
+                    <p className="text-[10px] text-muted-foreground">
+                      It appears in Calls Due on that day, assigned to you. Nobody is reminded —
+                      this is a queue entry, not a notification.
+                    </p>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         <DialogFooter>

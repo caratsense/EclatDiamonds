@@ -8,6 +8,12 @@ import { isSalesScoped, readableParty } from '../common/sales-scope';
 import { StoreScopeService } from '../common/store-scope.service';
 import { ActivityService } from './activity.service';
 import { businessDate } from '../common/tz.util';
+import { callAttemptsForParty } from './call-attempts';
+import {
+  describeCallOutcome,
+  isNextCallDateAllowed,
+  normaliseCallOutcome,
+} from './call-note';
 
 /**
  * The central calling / follow-up workspace.
@@ -414,7 +420,7 @@ export class CallingService {
    * a caller with no number at all, and an empty state says so honestly.
    */
   private async customerSummary(user: AuthUser, partyId: string, showFull: boolean) {
-    const [party, orders, visits, lastVisit] = await Promise.all([
+    const [party, orders, visits, lastVisit, callAttempts] = await Promise.all([
       this.prisma.party.findFirst({
         where: { id: partyId, organisationId: user.organisationId },
         select: {
@@ -441,6 +447,18 @@ export class CallingService {
           attendedBy: { select: { id: true, name: true } },
         },
       }),
+      /*
+       * "3 attempts, never connected" — the one fact a caller needs before
+       * dialling that no number on this card carried.
+       *
+       * Counted over BOTH call records, because the panel used to be blind to
+       * half of them: the Calls tab lists `CallLog` rows against this task
+       * only, so a customer rung four times off three different tasks, or rung
+       * from the handset and written up on the customer screen, read as a first
+       * attempt. A caller then opens with "I hope this is a good time" on the
+       * fourth ring-round.
+       */
+      this.callAttemptsFor(user, partyId),
     ]);
     if (!party) return null;
 
@@ -462,7 +480,30 @@ export class CallingService {
       lastVisitAt: lastVisit?.timeIn ?? null,
       lastVisitStore: lastVisit?.store ?? null,
       lastAttendedBy: lastVisit?.attendedBy ?? null,
+      /**
+       * null when nobody has ever rung them. Not `{ attempts: 0 }`, which a
+       * screen renders as a measurement of a customer nobody has tried.
+       */
+      callAttempts,
     };
+  }
+
+  /**
+   * How many times this customer has been tried, over BOTH call records.
+   *
+   * Delegated to `callAttemptsForParty` rather than implemented here, because
+   * this screen and the customer screen have to report the SAME number and two
+   * implementations of one number are how they stopped doing so: each had a
+   * role-filtered `CallLog` half and an organisation-wide `LeadNote` half beside
+   * it. The whole of the rule, and why the role filter belongs at the gate
+   * rather than in the tally, is written down in call-attempts.ts.
+   *
+   * The gate here is `loadTask`: organisation, then `assertStoreAllowed` on the
+   * task's branch, then "a salesperson works the tasks put on them". A caller
+   * who reaches this `partyId` has already been through all three.
+   */
+  private async callAttemptsFor(user: AuthUser, partyId: string) {
+    return callAttemptsForParty(this.prisma, user, partyId);
   }
 
   /**
@@ -490,6 +531,19 @@ export class CallingService {
   ) {
     const task = await this.loadTask(user, taskId);
 
+    /*
+     * The outcome, in ONE spelling, so "no answer" is one measurement.
+     *
+     * This dialog stored `'no_answer'` and the customer screen's dialog stored
+     * `'No answer'`, for the same outcome of the same kind of call. Any report
+     * grouping on the column counted them as two different things — and since
+     * "no answer" is the commonest result of a call, that was most of the
+     * report. `normaliseCallOutcome` collapses the known spellings and leaves a
+     * tenant's own words exactly as typed. The canonical values are the ones
+     * this screen already sent, so nothing already stored moves.
+     */
+    const disposition = normaliseCallOutcome(input.disposition) ?? input.disposition.trim();
+
     const call = await this.prisma.callLog.create({
       data: {
         organisationId: user.organisationId,
@@ -504,7 +558,7 @@ export class CallingService {
         provider: input.provider?.trim() || 'manual',
         providerCallId: input.providerCallId?.trim() || null,
         agentUserId: user.id,
-        disposition: input.disposition,
+        disposition,
         notes: input.notes ?? null,
         durationSec: input.durationSec ?? null,
         recordingUrl: input.recordingUrl ?? null,
@@ -535,6 +589,23 @@ export class CallingService {
         throw new BadRequestException('That is not a usable date.');
       }
       /*
+       * A callback cannot be booked for a day that has gone.
+       *
+       * There was no lower bound at all, so a mistyped year reopened the task
+       * with a `dueDate` in the past — it came back into the queue already
+       * overdue, in red, under a heading the agent had just moved it out of,
+       * and the only way to tell it from genuine neglect was to read the audit
+       * trail. The upper bound catches `2206` for `2026`, which books a
+       * callback no queue will ever surface. Same rule as the customer screen's
+       * next-call picker, so the two cannot disagree — see
+       * `isNextCallDateAllowed`.
+       */
+      if (!isNextCallDateAllowed(chosen, new Date())) {
+        throw new BadRequestException(
+          'A callback has to be today or a day in the next two years.',
+        );
+      }
+      /*
        * Reduced to the calendar date AT THE BRANCH before it is written.
        *
        * `dueDate` is `@db.Date`, so Postgres truncates whatever instant it is
@@ -559,7 +630,14 @@ export class CallingService {
         storeId: task.storeId ?? undefined,
         type: 'call.logged',
         channel: 'phone',
-        summary: `Call — ${input.disposition}${
+        /*
+         * The outcome in WORDS on the timeline, not the stored key. A manager
+         * scrolling a customer's history read "Call — no_answer"; what the
+         * outcome means is the whole reason the row is there, and a database
+         * value with an underscore in it is not a sentence anybody reads.
+         * `describeCallOutcome` hands a tenant's own words back untouched.
+         */
+        summary: `Call — ${describeCallOutcome(disposition) ?? disposition}${
           rescheduledTo ? `, calling back ${rescheduledTo.toDateString()}` : ''
         }`,
         entityType: 'CallLog',
@@ -572,7 +650,7 @@ export class CallingService {
       entityType: 'Task',
       entityId: task.id,
       storeId: task.storeId,
-      summary: `Logged a call on "${task.title}" — ${input.disposition}.`,
+      summary: `Logged a call on "${task.title}" — ${describeCallOutcome(disposition) ?? disposition}.`,
     });
 
     return {

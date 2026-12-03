@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 import { StoreScopeService } from '../common/store-scope.service';
+import { businessDate } from '../common/tz.util';
 import { AuditService } from '../common/audit.service';
 import { isSalesScoped, partyWorkedBy, readableParty } from '../common/sales-scope';
 import { ROLE_RANK } from '../common/role.util';
@@ -11,12 +12,15 @@ import { ActivityService } from './activity.service';
 import { IdentityService } from './identity.service';
 import { AttributionService } from './attribution.service';
 import { NOTE_KINDS } from './dto/crm.dto';
+import { callAttemptsForParty } from './call-attempts';
 import {
   CALL_NOTE_CHANNEL,
   CALL_NOTE_EVENT_TYPE,
   CALL_NOTE_KIND,
   callNoteSummary,
   effectiveNoteDate,
+  nextCallTaskTitle,
+  normaliseCallOutcome,
   plainNoteSummary,
   sortByEventDate,
 } from './call-note';
@@ -153,6 +157,7 @@ export class Customer360Service {
       followUps,
       openMerges,
       lastCall,
+      callAttempts,
     ] = await Promise.all([
       this.identity.contactPointsFor(user, partyId),
       this.prisma.lead.findMany({
@@ -273,6 +278,7 @@ export class Customer360Service {
         },
       }),
       this.lastCallFor(user, partyId),
+      this.callAttemptsFor(user, partyId),
     ]);
 
     const timeline = await this.activity.timelineForParty(user, partyId, { limit: 50 });
@@ -316,6 +322,18 @@ export class Customer360Service {
          * happened into "never spoken to".
          */
         lastCall,
+        /**
+         * "…and how did it go?" — the other half of the same question, and the
+         * half a date cannot answer. "3 attempts, never connected" is a
+         * different lead from "spoke twice, still deciding", and until this was
+         * here the screen showed one date for both of them.
+         *
+         * Three numbers and a sentence, never a single total: see
+         * `CallAttempts` for why one figure would be a fourth number nobody
+         * could reconcile. Null when nobody has logged a call at all — a blank
+         * is the honest answer and a zero would read as a count somebody took.
+         */
+        callAttempts,
       },
       leads,
       conversations,
@@ -560,13 +578,33 @@ export class Customer360Service {
       occurredAt?: Date | null;
       callDirection?: string | null;
       callDisposition?: string | null;
+      /**
+       * The day the NEXT call is owed, if the person booking this one said so.
+       *
+       * Opt-in and never inferred — see `CreateCustomerNoteDto.nextCallOn`.
+       * Honoured only on a call: a next call booked off a WhatsApp note would
+       * be a task whose reason nobody could reconstruct.
+       */
+      nextCallOn?: Date | null;
     },
   ) {
     const party = await this.prisma.party.findFirst({
       where: { id: partyId, ...readableParty(user) },
-      select: { id: true, storeId: true },
+      select: { id: true, name: true, storeId: true },
     });
     if (!party) throw new NotFoundException('Customer not found');
+
+    /*
+     * The outcome, in ONE spelling.
+     *
+     * The two dialogs that write a call outcome seeded two: `'no_answer'` from
+     * the calling queue and `'No answer'` from this screen's own suggestion
+     * chips. A report grouping on the column therefore counted one outcome as
+     * two kinds of thing — and "no answer" is the commonest result of a call,
+     * so that was most of the measurement. The tenant's own words still go
+     * through untouched; see `normaliseCallOutcome`.
+     */
+    const outcome = normaliseCallOutcome(input.callDisposition);
 
     const note = await this.prisma.leadNote.create({
       data: {
@@ -581,14 +619,131 @@ export class Customer360Service {
         text: input.text.trim(),
         occurredAt: input.occurredAt ?? null,
         callDirection: input.callDirection ?? null,
-        callDisposition: input.callDisposition?.trim() || null,
+        callDisposition: outcome,
       },
       select: NOTE_FIELDS,
     });
 
     this.projectNote(user, note, party.storeId);
 
-    return this.presentNote(user, note);
+    const nextCall =
+      input.kind === CALL_NOTE_KIND && input.nextCallOn
+        ? await this.bookNextCall(user, {
+            partyId,
+            customerName: party.name,
+            storeId: party.storeId,
+            dueDate: input.nextCallOn,
+            outcome,
+          })
+        : null;
+
+    return { ...this.presentNote(user, note), nextCall };
+  }
+
+  /**
+   * Put the next call into somebody's Calls Due queue.
+   *
+   * ## Why a `Task` and not a `LeadFollowUp`
+   *
+   * `LeadFollowUp` is the richer record — it has a `reminderAt`, a sweep that
+   * notifies the assignee, the sidebar badge and the reminders strip. It also
+   * has `leadId` NOT NULL, and the common case on this screen is a call logged
+   * against a CUSTOMER with no open enquiry: a repeat buyer rung about a repair,
+   * a scheme member rung about an instalment. For them a `LeadFollowUp` cannot
+   * exist at all, so booking the next call through it would work for some
+   * customers and silently do nothing for the rest — the worst of the two
+   * failures available here.
+   *
+   * `Task` takes a `partyId` on its own, and it IS the Calls Due queue: the
+   * calling workspace reads `Task` and nothing else. So a call logged on the
+   * customer screen now lands in the same queue a call logged from that queue
+   * reschedules into, which is the whole of "drive the next action".
+   *
+   * ## What this deliberately does NOT do
+   *
+   * It does not promise a reminder. `Task` has no `reminderAt` column and no
+   * sweep behind it; giving it one means a migration, a notifier and idempotent
+   * claiming, which is a feature and not a field. The UI therefore says the
+   * call "appears in Calls Due on <date>", which is true, rather than implying
+   * a bell that will never ring.
+   *
+   * ## Scope
+   *
+   * No new guard: `readableParty` has already refused a customer this caller
+   * may not reach, and the branch is the customer's own (`party.storeId`),
+   * which may be null — an unbranched task is a supported, head-office-visible
+   * row that `storeOrUnbranchedFilter` already accounts for in the queue. The
+   * assignee is the caller: the person who took the call is the person who
+   * promised the next one, and handing it to somebody else from here would be a
+   * task appearing in a colleague's queue with no conversation behind it.
+   */
+  private async bookNextCall(
+    user: AuthUser,
+    input: {
+      partyId: string;
+      customerName: string | null;
+      storeId: string | null;
+      dueDate: Date;
+      outcome: string | null;
+    },
+  ) {
+    /*
+     * Reduced to the calendar date AT THE BRANCH before it is written.
+     *
+     * `Task.dueDate` is `@db.Date`, so Postgres truncates whatever instant it
+     * is given by UTC. The same mistake in `CallingService.logCall` put every
+     * callback booked between midnight and 05:29 IST on the previous day, and
+     * the task was overdue the moment it was created. The form here sends a
+     * plain `YYYY-MM-DD`, but the DTO accepts any ISO 8601 instant and an
+     * integration will eventually send one.
+     */
+    const tz = await this.scope.resolveTimezone(user, input.storeId ?? undefined);
+    const dueDate = businessDate(input.dueDate, tz);
+
+    const task = await this.prisma.task.create({
+      data: {
+        organisationId: user.organisationId,
+        storeId: input.storeId,
+        partyId: input.partyId,
+        title: nextCallTaskTitle({ customerName: input.customerName, outcome: input.outcome }),
+        /*
+         * The remark is NOT copied in. It is already on the call note, where it
+         * is editable and audited; a second copy on the task would be the one
+         * that goes stale the moment the note is corrected, and the caller would
+         * read the stale one before dialling.
+         */
+        detail: 'Booked when the previous call was logged on the customer record.',
+        priority: 'normal',
+        status: 'open',
+        assigneeId: user.id,
+        // Denormalised beside `assigneeId` because that is what the Task table
+        // already does, and the queue still names an assignee who has left.
+        assignee: user.name,
+        createdById: user.id,
+        dueDate,
+      },
+      select: { id: true, dueDate: true, title: true },
+    });
+
+    await this.audit.record(user, {
+      action: 'crm.next_call_booked',
+      entityType: 'Task',
+      entityId: task.id,
+      storeId: input.storeId,
+      summary: `Next call booked for ${task.dueDate?.toISOString().slice(0, 10) ?? 'no date'} while logging a call.`,
+      metadata: { partyId: input.partyId, outcome: input.outcome },
+    });
+
+    return {
+      id: task.id,
+      dueDate: task.dueDate,
+      title: task.title,
+      /**
+       * Said out loud so the screen cannot imply otherwise: this is a queue
+       * entry, not a notification. Nobody is told on the day.
+       */
+      remindsNobody: true as const,
+    };
   }
 
   /**
@@ -663,8 +818,11 @@ export class Customer360Service {
         ...(input.text !== undefined ? { text: input.text.trim() } : {}),
         ...(input.occurredAt !== undefined ? { occurredAt: input.occurredAt } : {}),
         ...(input.callDirection !== undefined ? { callDirection: input.callDirection } : {}),
+        // Normalised on the way in, exactly as on the create: a correction that
+        // retyped "No answer" would otherwise re-introduce the second spelling
+        // the create path had just stopped writing.
         ...(input.callDisposition !== undefined
-          ? { callDisposition: input.callDisposition.trim() || null }
+          ? { callDisposition: normaliseCallOutcome(input.callDisposition) }
           : {}),
       },
       select: NOTE_FIELDS,
@@ -771,7 +929,7 @@ export class Customer360Service {
       OR: [{ partyId }, { lead: { partyId } }],
     };
 
-    const [stated, undated] = await Promise.all([
+    const [stated, undated, telephony] = await Promise.all([
       this.prisma.leadNote.findFirst({
         where: { ...reach, occurredAt: { not: null } },
         orderBy: { occurredAt: 'desc' },
@@ -782,29 +940,130 @@ export class Customer360Service {
         orderBy: { createdAt: 'desc' },
         select: NOTE_FIELDS,
       }),
+      /*
+       * THE OTHER CALL TABLE, AND WHY IT HAD TO BE READ HERE.
+       *
+       * There are two unconnected records of a call and each reader was blind
+       * to the other's. A call logged in the Calls Due queue writes a `CallLog`
+       * row; a call logged on this screen writes a `LeadNote`. This query read
+       * notes only, so "when did we last speak to them" came back "No call
+       * logged" for a customer an agent had rung from the queue that morning —
+       * and the export column, which reads `CallLog` only, said the opposite
+       * for the same customer on the same day.
+       *
+       * The bridge is on the READ side and only on the read side. `call-note.ts`
+       * records why the manual path refuses to ALSO write a `CallLog` — no
+       * duration, no numbers, no provider evidence, and `party-history` would
+       * count one call as "1 call, 1 note" — and that reasoning stands.
+       */
+      this.prisma.callLog.findFirst({
+        where: this.callReach(user, partyId),
+        orderBy: { startedAt: 'desc' },
+        select: {
+          id: true,
+          startedAt: true,
+          provider: true,
+          direction: true,
+          disposition: true,
+          notes: true,
+          agent: { select: { name: true } },
+        },
+      }),
     ]);
 
     const candidates = [stated, undated].filter((n): n is NonNullable<typeof n> => !!n);
-    if (candidates.length === 0) return null;
-    const latest = candidates.reduce((best, n) =>
-      effectiveNoteDate(n).getTime() > effectiveNoteDate(best).getTime() ? n : best,
-    );
+    const fromNote = candidates.length
+      ? candidates.reduce((best, n) =>
+          effectiveNoteDate(n).getTime() > effectiveNoteDate(best).getTime() ? n : best,
+        )
+      : null;
 
+    const noteCall = fromNote
+      ? {
+          id: fromNote.id,
+          /** When the call happened, as somebody stated it. */
+          at: effectiveNoteDate(fromNote),
+          /**
+           * False when nobody ever stated a date and this is the moment the row
+           * was typed instead. The screen says so out loud — an inferred date
+           * presented as a measured one is the thing this codebase refuses to
+           * do.
+           */
+          dateStated: fromNote.occurredAt != null,
+          text: fromNote.text,
+          direction: fromNote.callDirection,
+          disposition: fromNote.callDisposition,
+          authorName: fromNote.authorName,
+          onLead: fromNote.leadId != null,
+          /** Which record this came off, so the screen can say which. */
+          source: 'note' as const,
+        }
+      : null;
+
+    const telephonyCall = telephony
+      ? {
+          id: telephony.id,
+          at: telephony.startedAt,
+          /*
+           * A `CallLog` whose provider is 'manual' was typed by a person after
+           * the fact, and `logCall` hardcodes `startedAt: new Date()` — so its
+           * "call time" is the moment of the WRITE-UP, exactly the inferred
+           * date the note path keeps separate. Reported as inferred for that
+           * reason. A provider row's `startedAt` came off the network and is
+           * measured.
+           */
+          dateStated: telephony.provider !== 'manual',
+          text: telephony.notes ?? '',
+          direction: telephony.direction,
+          disposition: telephony.disposition,
+          authorName: telephony.agent?.name ?? null,
+          onLead: false,
+          source: 'telephony' as const,
+        }
+      : null;
+
+    const both = [noteCall, telephonyCall].filter((c): c is NonNullable<typeof c> => !!c);
+    if (both.length === 0) return null;
+    return both.reduce((best, c) => (c.at.getTime() > best.at.getTime() ? c : best));
+  }
+
+  /**
+   * How many times anybody has tried this customer, and how many of those were
+   * a conversation.
+   *
+   * Delegated to `callAttemptsForParty`, which is also what the calling queue's
+   * panel reads. It used to be implemented here AND there, and the two drifted
+   * in the one way that matters: in both, the `CallLog` half went through
+   * `callReach` while the `LeadNote` half beside it was organisation-wide, so
+   * one sum obeyed two rules and the two screens answered "attempts"
+   * differently. call-attempts.ts carries the rule and the reasoning.
+   *
+   * `callReach` below is UNCHANGED and still governs the call LIST and
+   * `lastCallFor`: a colleague's call is still a colleague's dealing. A count
+   * that names nobody is a different kind of fact from a list of what was said,
+   * and the gate for this one is `readableParty`, which has already refused a
+   * customer this caller may not reach.
+   */
+  private async callAttemptsFor(user: AuthUser, partyId: string) {
+    return callAttemptsForParty(this.prisma, user, partyId);
+  }
+
+  /**
+   * Which `CallLog` rows this caller may read about this customer.
+   *
+   * Lifted verbatim from `CallingService.callsForParty` rather than
+   * re-reasoned, because the two screens have to agree: a salesperson's own
+   * calls and the calls on their tasks, a manager's branches. A customer being
+   * readable is not the same as every call to them being readable — the number
+   * on the other end of a colleague's call is still a colleague's dealing.
+   */
+  private callReach(user: AuthUser, partyId: string): Prisma.CallLogWhereInput {
     return {
-      id: latest.id,
-      /** When the call happened, as somebody stated it. */
-      at: effectiveNoteDate(latest),
-      /**
-       * False when nobody ever stated a date and this is the moment the row was
-       * typed instead. The screen says so out loud — an inferred date presented
-       * as a measured one is the thing this codebase refuses to do.
-       */
-      dateStated: latest.occurredAt != null,
-      text: latest.text,
-      direction: latest.callDirection,
-      disposition: latest.callDisposition,
-      authorName: latest.authorName,
-      onLead: latest.leadId != null,
+      organisationId: user.organisationId,
+      partyId,
+      ...(isSalesScoped(user)
+        ? { OR: [{ agentUserId: user.id }, { task: { assigneeId: user.id } }] }
+        : { OR: [{ storeId: { in: user.storeIds } }, { storeId: null }] }),
     };
   }
 

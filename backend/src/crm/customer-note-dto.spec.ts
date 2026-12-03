@@ -200,3 +200,72 @@ describe('UpdateCustomerNoteDto — correcting a mistyped call', () => {
     expect(errors.map((e) => e.property)).toContain('kind');
   });
 });
+
+/**
+ * BOOKING THE NEXT CALL IN THE SAME GESTURE.
+ *
+ * `nextCallOn` turns the record into a loop: "I rang her, she asked me to try
+ * again Thursday" is one decision, and split across two requests it is a
+ * decision an agent can make and then fail to record. Which makes the date the
+ * load-bearing part — a next call booked for a day that has gone arrives in the
+ * Calls Due queue already overdue, and one booked for 2206 arrives nowhere at
+ * all.
+ */
+describe('CreateCustomerNoteDto — booking the next call', () => {
+  const base = { kind: 'call', text: 'No answer, try again Thursday' };
+
+  it('accepts today — "ring her again this evening" is a real instruction', () => {
+    expect(errorsFor(CreateCustomerNoteDto, { ...base, nextCallOn: localDay(0) })).toEqual([]);
+  });
+
+  it('accepts a day in the future, which is the ordinary case', () => {
+    expect(errorsFor(CreateCustomerNoteDto, { ...base, nextCallOn: localDay(3) })).toEqual([]);
+  });
+
+  /*
+   * The exact mirror of the `occurredAt` rule above, and it has to be its own
+   * decorator: a call that HAPPENED may not be dated tomorrow, a call that is
+   * OWED may not be dated yesterday. Reusing one rule for both would have
+   * refused every booking.
+   */
+  it('refuses a next call booked for a day that has gone', () => {
+    expect(errorsFor(CreateCustomerNoteDto, { ...base, nextCallOn: localDay(-1) })).toContain(
+      'nextCallOn',
+    );
+  });
+
+  it('refuses the mistyped year that books a call nobody will ever find', () => {
+    expect(errorsFor(CreateCustomerNoteDto, { ...base, nextCallOn: '2206-12-04' })).toContain(
+      'nextCallOn',
+    );
+  });
+
+  it('refuses something that is not a date at all', () => {
+    expect(errorsFor(CreateCustomerNoteDto, { ...base, nextCallOn: 'next Thursday' })).toContain(
+      'nextCallOn',
+    );
+  });
+
+  /*
+   * A next call booked off a WhatsApp note would be a task whose reason nobody
+   * could reconstruct — the same rule the direction and the outcome already
+   * carry, refused at the door with a 400 that names the field rather than
+   * written and quietly ignored.
+   */
+  it('refuses a next call on a note that is not a call', () => {
+    expect(
+      errorsFor(CreateCustomerNoteDto, {
+        kind: 'whatsapp',
+        text: 'Sent the catalogue',
+        nextCallOn: localDay(2),
+      }),
+    ).toContain('nextCallOn');
+  });
+
+  it('is optional, because most calls book nothing', () => {
+    // Absent means no next call was booked, and it has to keep meaning that:
+    // nothing on the server may default it, or a task appears in somebody's
+    // queue that nobody asked for.
+    expect(errorsFor(CreateCustomerNoteDto, base)).toEqual([]);
+  });
+});

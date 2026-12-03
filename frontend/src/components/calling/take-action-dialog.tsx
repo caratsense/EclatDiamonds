@@ -43,6 +43,7 @@ import {
   useLogCall,
   type CallRow,
 } from "@/lib/queries/calling";
+import { callAttemptsLine } from "@/components/crm/callings-section";
 import { TENANT_NAME } from "@/lib/brand";
 import { apiErrorMessage } from "@/lib/utils";
 
@@ -200,6 +201,11 @@ export function TakeActionDialog({ taskId, open, onOpenChange, session }: Props)
 
   const d = workspace.data;
 
+  // The same figure the customer screen shows, off the same
+  // `callAttemptsForParty`, now declared on `WorkspaceDetail.customer` so the
+  // queue reads it from the contract rather than through a cast.
+  const attemptsLine = callAttemptsLine(d?.customer?.callAttempts);
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[92dvh] max-w-3xl overflow-y-auto">
@@ -239,6 +245,27 @@ export function TakeActionDialog({ taskId, open, onOpenChange, session }: Props)
                   muted={!d.customer.lastVisitAt}
                 />
               </div>
+            ) : null}
+
+            {/*
+              "3 attempts, never connected" — BEFORE the dial, which is the only
+              moment it changes what the caller says. The panel used to be blind
+              to this: its Calls tab lists the `CallLog` rows against THIS task,
+              so a customer rung four times off three different tasks, or rung
+              from the handset and written up on the customer screen, read as a
+              first attempt. A caller then opens with "I hope this is a good
+              time" on the fourth ring-round.
+
+              Rendered as the server's own sentence and never recomposed here —
+              see `callAttemptsLine`. Absent entirely when nobody has rung them:
+              a blank is the honest answer, and this is the one line on the panel
+              where "0 attempts" would be read as a measurement.
+            */}
+            {attemptsLine ? (
+              <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
+                <Phone className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                {attemptsLine}
+              </p>
             ) : null}
 
             {d.customer ? (

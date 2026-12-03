@@ -135,6 +135,9 @@ export class CrmCustomersController {
       occurredAt: body.occurredAt ? new Date(body.occurredAt) : null,
       callDirection: body.callDirection ?? null,
       callDisposition: body.callDisposition ?? null,
+      // Absent means no next call was booked, and it has to keep meaning that —
+      // the DTO's own comment says why nothing here may default it.
+      nextCallOn: body.nextCallOn ? new Date(body.nextCallOn) : null,
     });
   }
 
