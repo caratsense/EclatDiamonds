@@ -27,6 +27,48 @@ import {
  */
 const MAX_ADS_RESOLVED = 50;
 
+/**
+ * Who may read an enquiry that reached no branch.
+ *
+ * The same rule the inbox follows (`ConversationsService.visibility` and its
+ * `branchClause`), and for the same two reasons. A thread at no branch belongs
+ * to nobody yet, so it fails closed to head office — otherwise every one of
+ * eleven managers reads the same unplaced enquiries as if they were theirs. And
+ * a CHOSEN branch means that branch (client, 28 Nov: "when she clicks on Mumbai
+ * Bandra only the Mumbai Bandra chats should be there"), so picking one drops
+ * the unrouted column rather than adding other people's strays to a branch's
+ * figures.
+ *
+ * The consequence is stated on the screen: a manager's "no branch" count is
+ * zero because those enquiries are not theirs to see, not because there are
+ * none.
+ *
+ * Exported because the per-advert drill-down has to answer this question
+ * identically. Two copies of a visibility rule is how one of them gets fixed.
+ */
+export function includesUnroutedEnquiries(user: AuthUser, requestedStoreId?: string): boolean {
+  if (requestedStoreId && requestedStoreId !== 'all') return false;
+  return user.role === 'head_office';
+}
+
+/**
+ * The branch predicate every ad-enquiry aggregate shares.
+ *
+ * ONE copy, because the drill-down's numbers must be the ranking's numbers: a
+ * panel counting over a slightly different set of branches than the row above
+ * it would disagree with it, and the disagreement would look like a counting
+ * bug rather than a scoping one. `FALSE` rather than an empty `IN ()` — which
+ * is a SQL error — for a caller with no branches at all.
+ *
+ * Interpolate it into a query that aliases `Conversation` as `c`.
+ */
+export function enquiryBranchScope(storeIds: string[], includesUnrouted: boolean): Prisma.Sql {
+  const branches = storeIds.length
+    ? Prisma.sql`c."storeId" IN (${Prisma.join(storeIds)})`
+    : Prisma.sql`FALSE`;
+  return includesUnrouted ? Prisma.sql`(${branches} OR c."storeId" IS NULL)` : branches;
+}
+
 /** One row of the aggregate: an advert's enquiries at one branch, or at none. */
 interface TallyRow {
   ad_id: string;
@@ -151,25 +193,9 @@ export class AdEnquiryCountsService {
     };
   }
 
-  /**
-   * Who may read an enquiry that reached no branch.
-   *
-   * The same rule the inbox follows (`ConversationsService.visibility` and its
-   * `branchClause`), and for the same two reasons. A thread at no branch
-   * belongs to nobody yet, so it fails closed to head office — otherwise every
-   * one of eleven managers reads the same unplaced enquiries as if they were
-   * theirs. And a CHOSEN branch means that branch (client, 28 Nov: "when she
-   * clicks on Mumbai Bandra only the Mumbai Bandra chats should be there"), so
-   * picking one drops the unrouted column rather than adding other people's
-   * strays to a branch's figures.
-   *
-   * The consequence is stated on the screen: a manager's "no branch" count is
-   * zero because those enquiries are not theirs to see, not because there are
-   * none.
-   */
+  /** The shared visibility rule, so this service and the drill-down agree. */
   private includesUnrouted(user: AuthUser, requestedStoreId?: string): boolean {
-    if (requestedStoreId && requestedStoreId !== 'all') return false;
-    return user.role === 'head_office';
+    return includesUnroutedEnquiries(user, requestedStoreId);
   }
 
   /**
@@ -189,12 +215,7 @@ export class AdEnquiryCountsService {
     storeIds: string[],
     includesUnrouted: boolean,
   ): Promise<TallyRow[]> {
-    const branches = storeIds.length
-      ? Prisma.sql`c."storeId" IN (${Prisma.join(storeIds)})`
-      : Prisma.sql`FALSE`;
-    const branchScope = includesUnrouted
-      ? Prisma.sql`(${branches} OR c."storeId" IS NULL)`
-      : branches;
+    const branchScope = enquiryBranchScope(storeIds, includesUnrouted);
 
     return this.prisma.$queryRaw<TallyRow[]>(Prisma.sql`
       SELECT t.ad_id,

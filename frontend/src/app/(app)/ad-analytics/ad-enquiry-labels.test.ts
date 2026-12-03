@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import type { AdEnquiryCampaign } from "@/lib/queries/ad-enquiries";
 
-import { advertLabel, campaignLabel, chartRows, CHART_ROWS } from "./ad-enquiry-labels";
+import {
+  advertLabel,
+  advertShare,
+  campaignLabel,
+  chartRows,
+  CHART_ROWS,
+  platformLabel,
+} from "./ad-enquiry-labels";
 
 /**
  * Nothing on this screen may render blank, and no ranking may be quietly
@@ -73,6 +80,60 @@ describe("what to call an advert", () => {
     expect(campaignLabel(campaign({ campaignName: null, adverts: [] }))).toBe(
       "An advert we could not identify",
     );
+  });
+});
+
+describe("an advert's share of its campaign", () => {
+  it("is the advert's arrivals out of the campaign's, as a whole percent", () => {
+    // The drill-down's whole purpose: one campaign, three videos, and a number
+    // that makes them comparable. 30 of 208 is 14%, and 14% next to 80% says
+    // something that "30" next to "167" does not.
+    expect(advertShare(30, 208)).toBe(14);
+    expect(advertShare(167, 208)).toBe(80);
+    expect(advertShare(40, 40)).toBe(100);
+  });
+
+  it("states no share at all when the campaign brought nobody", () => {
+    // "0% of the campaign" under a campaign row that also reads zero suggests
+    // the advert is the reason. Nothing arrived, so there is nothing to divide.
+    expect(advertShare(0, 0)).toBeNull();
+    expect(advertShare(0, -1)).toBeNull();
+  });
+
+  it("reports an impossible share rather than hiding it", () => {
+    // The per-advert rows are asserted to add up to the campaign total server
+    // side. If that ever broke, a share over 100% is the symptom — and a
+    // clamped 100% would conceal the one bug this screen cannot afford.
+    expect(advertShare(50, 40)).toBe(125);
+  });
+
+  it("is zero, not null, for an advert nobody arrived from in a live campaign", () => {
+    // A creative that brought nothing inside a campaign that brought 40 is a
+    // real answer, and the one she most wants to see: turn that video off.
+    expect(advertShare(0, 40)).toBe(0);
+  });
+});
+
+describe("which Meta surface they tapped", () => {
+  it("names the three surfaces a referral can be read as", () => {
+    expect(platformLabel("instagram")).toBe("Instagram");
+    expect(platformLabel("facebook")).toBe("Facebook");
+    expect(platformLabel("messenger")).toBe("Messenger");
+    expect(platformLabel("Instagram")).toBe("Instagram");
+  });
+
+  it("says unknown rather than guessing Facebook", () => {
+    /*
+     * Meta does not send `publisher_platform` on a Click-to-WhatsApp referral;
+     * the surface is read from the host of the `source_url` it carries. A
+     * thread whose host is unreadable genuinely is of unknown origin, and
+     * naming it Facebook because most ads are would put a fact on the row that
+     * nobody established.
+     */
+    expect(platformLabel(null)).toBe("Unknown source");
+    expect(platformLabel(undefined)).toBe("Unknown source");
+    expect(platformLabel("   ")).toBe("Unknown source");
+    expect(platformLabel("threads")).toBe("Unknown source");
   });
 });
 

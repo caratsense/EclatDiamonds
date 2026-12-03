@@ -231,6 +231,158 @@ describe('enquiries per advert', () => {
   });
 });
 
+/**
+ * THE DRILL-DOWN'S CONTRACT.
+ *
+ * The screen now lets a campaign row open to show the adverts beneath it, which
+ * turns the per-advert rows from a detail into a claim: the client reads the
+ * campaign total, opens it, and adds the adverts up by eye. If those two
+ * disagree by one she stops believing both — so the arithmetic is asserted here
+ * rather than left to follow from the implementation.
+ *
+ * Nothing about the collapsed campaign numbers changed to build the drill-down.
+ * These tests exist to keep it that way.
+ */
+describe('the adverts beneath a campaign', () => {
+  const named = (
+    campaignId: string | null,
+    campaignName: string | null,
+    adSetName: string | null = null,
+  ): ResolvedAdvert => ({ campaignId, campaignName, adSetName });
+
+  const tally = (over: Partial<AdEnquiryTally> & { adId: string }): AdEnquiryTally => ({
+    storeId: null,
+    storeName: null,
+    enquiries: 0,
+    replied: 0,
+    ...over,
+  });
+
+  it('adds its adverts up to exactly the campaign total, on every column', () => {
+    // Three creatives of one campaign, each at a different branch and one of
+    // them stranded with no routing rule — the shape of Nibhana's own account.
+    const rows = groupAdEnquiries(
+      [
+        tally({ adId: 'ad-video-a', storeId: 's1', storeName: 'MUMBAI BANDRA', enquiries: 30, replied: 12 }),
+        tally({ adId: 'ad-video-b', storeId: 's2', storeName: 'KALA GHODA', enquiries: 11, replied: 4 }),
+        tally({ adId: 'ad-video-c', storeId: null, enquiries: 167, replied: 40 }),
+      ],
+      new Map([
+        ['ad-video-a', named('c1', 'blue diamond 24/11')],
+        ['ad-video-b', named('c1', 'blue diamond 24/11')],
+        ['ad-video-c', named('c1', 'blue diamond 24/11')],
+      ]),
+    );
+
+    expect(rows).toHaveLength(1);
+    const campaign = rows[0];
+    const adverts = campaign.adverts;
+    expect(adverts).toHaveLength(3);
+    expect(adverts.reduce((n, a) => n + a.enquiries, 0)).toBe(campaign.enquiries);
+    expect(adverts.reduce((n, a) => n + a.replied, 0)).toBe(campaign.replied);
+    expect(adverts.reduce((n, a) => n + a.unrouted, 0)).toBe(campaign.unrouted);
+    // And the totals themselves, written out, so a change to the fold cannot
+    // satisfy the sums above by moving both sides together.
+    expect(campaign.enquiries).toBe(208);
+    expect(campaign.replied).toBe(56);
+    expect(campaign.unrouted).toBe(167);
+  });
+
+  it('gives every advert its own share, counted from its own threads', () => {
+    // The panel states each advert's wrote-again share, so each advert's rate
+    // has to be its own — not the campaign's rate repeated down the column,
+    // which is how a weak creative hides behind a strong one.
+    const rows = groupAdEnquiries(
+      [
+        tally({ adId: 'ad-good', storeId: 's1', storeName: 'Bandra', enquiries: 10, replied: 8 }),
+        tally({ adId: 'ad-poor', storeId: 's1', storeName: 'Bandra', enquiries: 10, replied: 1 }),
+      ],
+      new Map([
+        ['ad-good', named('c1', 'blue diamond 24/11')],
+        ['ad-poor', named('c1', 'blue diamond 24/11')],
+      ]),
+    );
+
+    expect(rows[0].repliedPct).toBe(45);
+    expect(rows[0].adverts.map((a) => [a.adId, a.repliedPct])).toEqual([
+      ['ad-good', 80],
+      ['ad-poor', 10],
+    ]);
+  });
+
+  it('keeps an advert Meta could not name inside its campaign, never drops it', () => {
+    // Two creatives of one campaign where only one resolved — a creative added
+    // after the lookup cap bit, or deleted since. The campaign total includes
+    // its enquiries, so the panel has to list it or the adverts will not add up
+    // to the row above them.
+    const rows = groupAdEnquiries(
+      [
+        tally({ adId: 'ad-known', storeId: 's1', storeName: 'Bandra', enquiries: 6, replied: 2 }),
+        tally({ adId: 'ad-unknown', storeId: 's1', storeName: 'Bandra', enquiries: 4, replied: 1 }),
+      ],
+      new Map([
+        ['ad-known', named('c1', 'blue diamond 24/11')],
+        ['ad-unknown', null],
+      ]),
+    );
+
+    // Different campaign keys, because nothing says the unnamed one belongs to
+    // the named one — but it is listed, with its id and `named: false`.
+    const unknown = rows.flatMap((r) => r.adverts).find((a) => a.adId === 'ad-unknown');
+    expect(unknown).toBeDefined();
+    expect(unknown!.named).toBe(false);
+    expect(unknown!.enquiries).toBe(4);
+    for (const campaign of rows) {
+      expect(campaign.adverts.reduce((n, a) => n + a.enquiries, 0)).toBe(campaign.enquiries);
+    }
+  });
+
+  it('does not reorder a campaign\'s adverts when the rows arrive the other way round', () => {
+    /*
+     * The drill-down is a ranking inside a ranking. A Postgres GROUP BY
+     * promises nothing about the order of equal counts, so two creatives on
+     * seven arrivals each would swap places between two opens of the same
+     * panel — and an order that moves on its own is the one thing a ranking
+     * cannot afford.
+     */
+    const resolved = new Map([
+      ['ad-b', named('c1', 'blue diamond 24/11')],
+      ['ad-a', named('c1', 'blue diamond 24/11')],
+      ['ad-c', named('c1', 'blue diamond 24/11')],
+    ]);
+    const order = (tallies: AdEnquiryTally[]) =>
+      groupAdEnquiries(tallies, resolved)[0].adverts.map((a) => a.adId);
+
+    const forwards = order([
+      tally({ adId: 'ad-b', enquiries: 7 }),
+      tally({ adId: 'ad-a', enquiries: 7 }),
+      tally({ adId: 'ad-c', enquiries: 9 }),
+    ]);
+    const backwards = order([
+      tally({ adId: 'ad-c', enquiries: 9 }),
+      tally({ adId: 'ad-a', enquiries: 7 }),
+      tally({ adId: 'ad-b', enquiries: 7 }),
+    ]);
+
+    // Busiest first, then by id — never by the order the rows came back in.
+    expect(forwards).toEqual(['ad-c', 'ad-a', 'ad-b']);
+    expect(backwards).toEqual(forwards);
+  });
+
+  it('lists the one advert of a one-advert campaign rather than nothing', () => {
+    // The panel has to say something when there is nothing to compare: an
+    // empty drill-down under a campaign with 40 enquiries would read as a
+    // broken panel rather than as a campaign running a single creative.
+    const rows = groupAdEnquiries(
+      [tally({ adId: 'ad-only', storeId: 's1', storeName: 'Bandra', enquiries: 40, replied: 15 })],
+      new Map([['ad-only', named('c1', 'blue diamond 24/11')]]),
+    );
+
+    expect(rows[0].adverts).toHaveLength(1);
+    expect(rows[0].adverts[0].enquiries).toBe(rows[0].enquiries);
+  });
+});
+
 describe('the window she picked', () => {
   const now = new Date('2026-11-28T09:00:00.000Z');
 

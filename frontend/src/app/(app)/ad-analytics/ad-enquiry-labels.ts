@@ -4,13 +4,16 @@ import type {
 } from "@/lib/queries/ad-enquiries";
 
 /**
- * What to call an advert, and which rows the chart can hold.
+ * What to call an advert, what share of its campaign it brought, and which rows
+ * the chart can hold.
  *
- * Pure and separate from the page because both answers have a rule behind them
- * that is worth reading on its own: NOTHING IS EVER RENDERED BLANK, and the
+ * Pure and separate from the page because every answer here has a rule behind
+ * it worth reading on its own: NOTHING IS EVER RENDERED BLANK, no share is
+ * stated out of nothing, no surface is named that Meta did not name, and the
  * chart never shows a cut-down ranking without saying it is cut down. The
- * screen exists so the client can see which advert is working, so a nameless
- * row and a quietly truncated list are the two ways it could mislead.
+ * screen exists so the client can see which advert is working — so a nameless
+ * row, a guessed platform and a quietly truncated list are the three ways it
+ * could mislead.
  */
 
 /** How many bars one card can hold before the names stop being readable. */
@@ -39,6 +42,50 @@ export function campaignLabel(
   if (name) return name;
   const [first] = campaign.adverts;
   return first ? advertLabel(first) : "An advert we could not identify";
+}
+
+/**
+ * What share of its campaign's arrivals one advert brought.
+ *
+ * The question the drill-down exists for: a campaign brought 208 enquiries and
+ * she wants to know which of its three videos brought them. The share is what
+ * makes two creatives comparable at a glance — 80% and 5% of one campaign says
+ * something that "167" and "11" beside each other does not.
+ *
+ * NULL rather than 0 when the campaign brought nobody. A campaign with no
+ * arrivals has no shares to divide, and "0% of the campaign" on a row sitting
+ * under a campaign row that also reads zero suggests the advert is the reason.
+ *
+ * Rounded to a whole percent, like every other share on this screen, and never
+ * clamped: if the per-advert rows ever stopped adding up to the campaign total
+ * the shares would exceed 100% and say so, which is better than hiding it.
+ */
+export function advertShare(advertEnquiries: number, campaignEnquiries: number): number | null {
+  if (campaignEnquiries <= 0) return null;
+  return Math.round((advertEnquiries / campaignEnquiries) * 100);
+}
+
+/**
+ * The name of the Meta surface an advert was tapped on.
+ *
+ * "Unknown source" rather than "Facebook", "Other" or a blank. Meta does not
+ * send `publisher_platform` on a Click-to-WhatsApp referral — the surface is
+ * read from the host of the `source_url` the referral carries — so a thread
+ * whose host is unreadable genuinely is of unknown origin. Naming it Facebook
+ * because most ads are would put a fact on the row that nobody established,
+ * and a manager reading it would have no way to tell it was a guess.
+ */
+export function platformLabel(platform: string | null | undefined): string {
+  switch (platform?.trim().toLowerCase()) {
+    case "instagram":
+      return "Instagram";
+    case "facebook":
+      return "Facebook";
+    case "messenger":
+      return "Messenger";
+    default:
+      return "Unknown source";
+  }
 }
 
 export interface ChartRow {
