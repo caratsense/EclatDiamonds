@@ -47,6 +47,7 @@ import {
 import { toast } from "sonner";
 
 import { BroadcastFilter } from "@/components/crm/broadcast-filter";
+import { CallingsRow, splitCalls } from "@/components/crm/callings-section";
 import {
   CustomerDetailsDialog,
   primaryContactValue,
@@ -1331,6 +1332,16 @@ function ThreadView({
   const notes = useCustomerNotes(notesPartyId);
   const addNote = useAddCustomerNote(notesPartyId);
   /*
+   * Calls come out of the notes list and into their own row below it.
+   *
+   * One query, split in two: a logged call IS a note of kind 'call', so asking
+   * for them separately would be a second request for rows already in hand. The
+   * split matters because the Notes count has to stop including them — a panel
+   * reporting "Notes (3) · Callings (2)" for three notes and two calls is
+   * counting five things that are four.
+   */
+  const { calls: customerCalls, notes: plainNotes } = splitCalls(notes.data);
+  /*
    * The customer's REAL details for the panel on the right — their email, their
    * city, the ways they are reached.
    *
@@ -2411,18 +2422,20 @@ function ThreadView({
                   // Not a button at all when there is nothing to show: a
                   // control that opens an empty drawer teaches people to stop
                   // pressing it.
-                  disabled={!notes.data?.length}
+                  disabled={!plainNotes.length}
                   aria-expanded={notesOpen}
                   className="font-medium flex items-center gap-1.5 disabled:cursor-default"
                 >
                   <FileText className="h-3.5 w-3.5 text-muted-foreground" />
                   Notes
                   {/* The real count, so a thread with history says so before it
-                      is opened. Omitted rather than shown as 0 while loading. */}
-                  {notes.data?.length ? (
+                      is opened. Omitted rather than shown as 0 while loading.
+                      Calls are NOT in it — they have their own row below, and
+                      counting them twice would overstate what is on file. */}
+                  {plainNotes.length ? (
                     <>
                       <span className="num text-[10px] text-muted-foreground">
-                        ({notes.data.length})
+                        ({plainNotes.length})
                       </span>
                       <ChevronDown
                         className={`h-3 w-3 text-muted-foreground transition-transform ${
@@ -2441,9 +2454,9 @@ function ThreadView({
                   + Add
                 </button>
               </div>
-              {notesOpen && notes.data?.length ? (
+              {notesOpen && plainNotes.length ? (
                 <ul className="space-y-2 px-3 pb-3">
-                  {notes.data.map((n) => (
+                  {plainNotes.map((n) => (
                     <li key={n.id} className="rounded-md border border-border/70 bg-muted/20 p-2">
                       <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground">
                         {n.text}
@@ -2461,6 +2474,20 @@ function ThreadView({
                 </ul>
               ) : null}
             </div>
+
+            {/*
+              CALLINGS — directly under Notes, which is where the client asked
+              for it ("add an option under notes where manager can put date of
+              call"). A call is a note of kind 'call' with the one thing a note
+              never carried: the date it actually happened. Same row shape, same
+              gesture, one kind along.
+            */}
+            <CallingsRow
+              partyId={notesPartyId}
+              calls={customerCalls}
+              customerName={party?.name}
+              timeZone={whenOpts.timeZone}
+            />
 
             <div className="p-3 flex items-center justify-between hover:bg-muted/30 transition-colors">
               <span className="font-medium flex items-center gap-1.5">
@@ -2545,13 +2572,13 @@ function ThreadView({
               maxLength={2000}
               disabled={!party}
             />
-            {notes.data?.length ? (
+            {plainNotes.length ? (
               <div className="space-y-1.5 border-t border-border pt-3">
                 <p className="text-[11px] font-medium text-muted-foreground">
                   Already on record
                 </p>
                 <ul className="max-h-40 space-y-1.5 overflow-y-auto">
-                  {notes.data.slice(0, 8).map((n) => (
+                  {plainNotes.slice(0, 8).map((n) => (
                     <li key={n.id} className="rounded-md border border-border bg-muted/30 p-2 text-xs">
                       <p className="leading-relaxed">{n.text}</p>
                       <p className="mt-1 text-[10px] text-muted-foreground">

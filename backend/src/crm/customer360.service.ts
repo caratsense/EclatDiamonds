@@ -1,13 +1,25 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 import { StoreScopeService } from '../common/store-scope.service';
-import { isSalesScoped, readableParty } from '../common/sales-scope';
+import { AuditService } from '../common/audit.service';
+import { isSalesScoped, partyWorkedBy, readableParty } from '../common/sales-scope';
+import { ROLE_RANK } from '../common/role.util';
 import { AuthUser } from '../common/auth-user';
 import { ActivityService } from './activity.service';
 import { IdentityService } from './identity.service';
 import { AttributionService } from './attribution.service';
+import { NOTE_KINDS } from './dto/crm.dto';
+import {
+  CALL_NOTE_CHANNEL,
+  CALL_NOTE_EVENT_TYPE,
+  CALL_NOTE_KIND,
+  callNoteSummary,
+  effectiveNoteDate,
+  plainNoteSummary,
+  sortByEventDate,
+} from './call-note';
 
 /**
  * Customer 360 (Phase A3) — everything known about one customer, assembled from
@@ -24,6 +36,28 @@ import { AttributionService } from './attribution.service';
  * they are one person — but their purchases at another branch are not this
  * salesperson's to read.
  */
+/**
+ * Every field the notes/calls stack reads, in one place.
+ *
+ * Shared by the list, the writes, the edit lookup and the last-call query so
+ * they cannot drift: a field added to the list but not to the row a write
+ * returns is how a freshly logged call renders blank until the page is
+ * refreshed. `authorId` is here for the edit permission, never to be rendered.
+ */
+const NOTE_FIELDS = {
+  id: true,
+  kind: true,
+  text: true,
+  createdAt: true,
+  occurredAt: true,
+  callDirection: true,
+  callDisposition: true,
+  authorId: true,
+  authorName: true,
+  partyId: true,
+  leadId: true,
+} as const satisfies Prisma.LeadNoteSelect;
+
 @Injectable()
 export class Customer360Service {
   constructor(
@@ -32,6 +66,7 @@ export class Customer360Service {
     private readonly activity: ActivityService,
     private readonly identity: IdentityService,
     private readonly attribution: AttributionService,
+    private readonly audit: AuditService,
   ) {}
 
   /** Find a customer by any known identity — the showroom "who is this?" lookup. */
@@ -117,6 +152,7 @@ export class Customer360Service {
       returns,
       followUps,
       openMerges,
+      lastCall,
     ] = await Promise.all([
       this.identity.contactPointsFor(user, partyId),
       this.prisma.lead.findMany({
@@ -236,6 +272,7 @@ export class Customer360Service {
           OR: [{ primaryPartyId: partyId }, { duplicatePartyId: partyId }],
         },
       }),
+      this.lastCallFor(user, partyId),
     ]);
 
     const timeline = await this.activity.timelineForParty(user, partyId, { limit: 50 });
@@ -269,6 +306,16 @@ export class Customer360Service {
         totalPaid: totalPaid.toFixed(2),
         firstSeen: party.createdAt,
         lastActivityAt: timeline.events[0]?.occurredAt ?? null,
+        /**
+         * "When did we last speak to them?" — answerable without opening the
+         * timeline, because that is what the question is for. Null when nobody
+         * has logged a call, which is a real answer and not a zero.
+         *
+         * Read from the notes, not from the timeline: the timeline is a
+         * best-effort projection and a dropped event would turn a call that
+         * happened into "never spoken to".
+         */
+        lastCall,
       },
       leads,
       conversations,
@@ -428,8 +475,24 @@ export class Customer360Service {
    * Reachability is `readableParty`, the same rule the profile uses: a
    * salesperson reads customers they work with, everyone else reads their
    * organisation's.
+   *
+   * ## Why `kind` is a filter and not something the caller sifts afterwards
+   *
+   * The Callings card asks this endpoint for the calls on a customer. Filtering
+   * client-side off an unfiltered page is how it told a repeat customer's
+   * manager "No calls logged" while the summary card three inches above read
+   * "Last call — 14 Nov": sixty plain notes typed since that call filled the
+   * page of fifty, so the calls never left the database. One screen, two
+   * contradictory answers to the question the feature was built for. The page
+   * limit has to apply to the rows the caller actually asked for.
    */
-  async notesFor(user: AuthUser, partyId: string, limit = 50) {
+  async notesFor(user: AuthUser, partyId: string, limit = 50, kind?: string) {
+    if (kind !== undefined && !NOTE_KINDS.includes(kind)) {
+      // Named rather than silently returning nothing: an unknown kind is a
+      // caller bug, and an empty list reads as "this customer has none".
+      throw new BadRequestException(`kind must be one of ${NOTE_KINDS.join(', ')}`);
+    }
+
     const party = await this.prisma.party.findFirst({
       where: { id: partyId, ...readableParty(user) },
       select: { id: true },
@@ -439,34 +502,66 @@ export class Customer360Service {
     const rows = await this.prisma.leadNote.findMany({
       // Either key reaching this customer qualifies. The lead branch is what
       // makes a note left on an opportunity also show up on the person.
-      where: { OR: [{ partyId }, { lead: { partyId } }] },
+      //
+      // `organisationId` is stated as well as implied. Reachability already
+      // comes from the `readableParty` check above, but this was the one read in
+      // the notes/calls stack that leant entirely on an indirect scope, and a
+      // table with two nullable parents is the wrong place to leave that.
+      where: {
+        organisationId: user.organisationId,
+        ...(kind !== undefined ? { kind } : {}),
+        OR: [{ partyId }, { lead: { partyId } }],
+      },
+      /*
+       * Paged on `createdAt`, NOT on the stated date.
+       *
+       * `createdAt` is immutable and indexed, which is what a page boundary
+       * needs: a note whose stated date somebody corrects must not jump across
+       * the limit and vanish. The call DATE is what the reader cares about, so
+       * ordering by it is applied to the returned page below, and the customer's
+       * timeline — the view that must be in call-date order — gets that order
+       * from the database because the projection's `occurredAt` IS the call
+       * date.
+       */
       orderBy: { createdAt: 'desc' },
       take: Math.min(Math.max(limit, 1), 200),
-      select: {
-        id: true,
-        kind: true,
-        text: true,
-        createdAt: true,
-        authorName: true,
-        leadId: true,
-      },
+      select: NOTE_FIELDS,
     });
 
-    return rows.map((r) => ({
-      ...r,
-      /** True when this was written against one opportunity, not the person. */
-      onLead: r.leadId != null,
-    }));
+    /*
+     * The page, re-ordered by WHEN THE EVENT HAPPENED.
+     *
+     * The comment above used to promise this and nothing did it, so the API
+     * returned typed-date order while its own documentation said call-date
+     * order and the only thing holding the list right was the frontend sorting
+     * it again. A caller that trusted the documented order — a report, a second
+     * screen — would have put a call written up three days late at the top and
+     * answered "when did we last speak to them" with the wrong call.
+     */
+    return sortByEventDate(rows).map((r) => this.presentNote(user, r));
   }
 
   /**
-   * Record what somebody makes of this customer.
+   * Record what somebody makes of this customer, or log a call they made.
    *
    * Deliberately NOT attached to a lead: a view of the person outlives any one
    * opportunity, and what Éclat asked for — what the branch thinks of this
    * customer — is not a fact about a sale that may never happen.
+   *
+   * With `kind: 'call'` this is the manual call log the client asked for. See
+   * call-note.ts for why it is a note and not a `CallLog`.
    */
-  async addNote(user: AuthUser, partyId: string, input: { text: string; kind: string }) {
+  async addNote(
+    user: AuthUser,
+    partyId: string,
+    input: {
+      text: string;
+      kind: string;
+      occurredAt?: Date | null;
+      callDirection?: string | null;
+      callDisposition?: string | null;
+    },
+  ) {
     const party = await this.prisma.party.findFirst({
       where: { id: partyId, ...readableParty(user) },
       select: { id: true, storeId: true },
@@ -484,23 +579,370 @@ export class Customer360Service {
         authorName: user.name,
         kind: input.kind,
         text: input.text.trim(),
+        occurredAt: input.occurredAt ?? null,
+        callDirection: input.callDirection ?? null,
+        callDisposition: input.callDisposition?.trim() || null,
+      },
+      select: NOTE_FIELDS,
+    });
+
+    this.projectNote(user, note, party.storeId);
+
+    return this.presentNote(user, note);
+  }
+
+  /**
+   * One note as a screen reads it.
+   *
+   * `authorId` is dropped: `canEdit` is what the screen actually needs from it,
+   * and a list of notes is not a place to hand out staff ids. `authorName` is
+   * already denormalised for display.
+   */
+  private presentNote<T extends { authorId: string | null; leadId: string | null }>(
+    user: AuthUser,
+    row: T,
+  ) {
+    const { authorId, ...rest } = row;
+    return {
+      ...rest,
+      /** True when this was written against one opportunity, not the person. */
+      onLead: row.leadId != null,
+      /** Who may fix this one — decided here so the screen never has to guess. */
+      canEdit: this.mayEditNote(user, authorId),
+    };
+  }
+
+  /**
+   * Fix a mistyped call or note.
+   *
+   * There IS an edit path, rather than "log another one", because the field most
+   * likely to be wrong is the date — and a wrong date is not a harmless typo
+   * here: it is the answer to "when did we last speak to them", and a second row
+   * correcting the first would leave both in the count and the earlier one still
+   * at the top of the list.
+   *
+   * The author may fix their own; a store manager and above may fix anybody's at
+   * a customer they can already read. A salesperson cannot quietly rewrite a
+   * colleague's record of a call.
+   */
+  async updateNote(
+    user: AuthUser,
+    partyId: string,
+    noteId: string,
+    input: {
+      text?: string;
+      /**
+       * `null` clears it; `undefined` leaves it alone.
+       *
+       * Clearing matters as much as changing: a date typed onto a note that
+       * genuinely has none cannot be taken back otherwise, and the note then
+       * claims a stated call date for ever — which is the `dateStated`
+       * distinction defeated from the other side.
+       */
+      occurredAt?: Date | null;
+      /** `null` clears it; `undefined` leaves it alone. */
+      callDirection?: string | null;
+      callDisposition?: string;
+    },
+  ) {
+    const { note, storeId } = await this.loadEditableNote(user, partyId, noteId);
+
+    const touchesCallFields = input.callDirection !== undefined || input.callDisposition !== undefined;
+    if (touchesCallFields && note.kind !== CALL_NOTE_KIND) {
+      // `UpdateCustomerNoteDto` cannot check this for itself: it does not accept
+      // `kind`, deliberately, so the kind it would compare against is only known
+      // once the row is loaded.
+      throw new BadRequestException(
+        `Direction and outcome only apply to a note of kind '${CALL_NOTE_KIND}'`,
+      );
+    }
+
+    const updated = await this.prisma.leadNote.update({
+      where: { id: note.id },
+      data: {
+        ...(input.text !== undefined ? { text: input.text.trim() } : {}),
+        ...(input.occurredAt !== undefined ? { occurredAt: input.occurredAt } : {}),
+        ...(input.callDirection !== undefined ? { callDirection: input.callDirection } : {}),
+        ...(input.callDisposition !== undefined
+          ? { callDisposition: input.callDisposition.trim() || null }
+          : {}),
+      },
+      select: NOTE_FIELDS,
+    });
+
+    /*
+     * The projection is rewritten, not added to. The timeline is a projection of
+     * this row (see ActivityService's header), so a corrected call date that
+     * left the old event in place would show the same call twice, on two days,
+     * one of which never happened.
+     */
+    this.prisma.activityEvent
+      .deleteMany({
+        where: {
+          organisationId: user.organisationId,
+          entityType: 'LeadNote',
+          entityId: note.id,
+        },
+      })
+      .then(() => this.projectNote(user, updated, storeId))
+      .catch(() => undefined);
+
+    return this.presentNote(user, updated);
+  }
+
+  /**
+   * Remove a call or note that should never have been written.
+   *
+   * A hard delete, with its timeline event taken with it. A soft-deleted note
+   * would still be counted by `party-history`, which reports the number of notes
+   * and calls on a person to the deletion-approval screen — so "deleted" has to
+   * mean the count goes down, or the screen lies about what is on file.
+   *
+   * Which is exactly why it is AUDITED, and why the audit row carries the text.
+   * The count going down is the intent, so there is nothing left on the customer
+   * to notice the removal from: no row, no timeline event, and a history count
+   * that now reads one lower with no explanation. A store manager removing a
+   * colleague's record of what a customer said has to be findable afterwards,
+   * and the trail is the only place it can be found. Best-effort, like
+   * `PartiesService`' own deletion trail: the note is already gone and a failed
+   * audit write must not pretend otherwise.
+   */
+  async deleteNote(user: AuthUser, partyId: string, noteId: string) {
+    const { note, storeId } = await this.loadEditableNote(user, partyId, noteId);
+
+    await this.prisma.leadNote.delete({ where: { id: note.id } });
+
+    await this.audit.record(user, {
+      action: 'crm.customer_note_deleted',
+      entityType: 'LeadNote',
+      entityId: note.id,
+      storeId,
+      summary:
+        note.kind === CALL_NOTE_KIND
+          ? `Logged call deleted from a customer${note.authorName ? `, written up by ${note.authorName}` : ''}`
+          : `Customer note deleted${note.authorName ? `, written by ${note.authorName}` : ''}`,
+      metadata: {
+        kind: note.kind,
+        // The words themselves, because a trail saying only "a note was
+        // deleted" cannot answer the question anybody asks it.
+        text: note.text,
+        partyId,
+        onLead: note.leadId != null,
+        authorId: note.authorId,
+        authorName: note.authorName,
+        writtenAt: note.createdAt.toISOString(),
+        occurredAt: note.occurredAt?.toISOString() ?? null,
+        callDirection: note.callDirection,
+        callDisposition: note.callDisposition,
       },
     });
 
-    // Best effort, like every other activity write: the note is already saved
-    // and a timeline failure must not undo it.
-    this.activity
-      .recordFor(user, {
-        type: 'customer.note',
-        summary: `Note added — ${note.text.length > 80 ? `${note.text.slice(0, 77)}…` : note.text}`,
-        partyId,
-        storeId: party.storeId ?? undefined,
-        entityType: 'LeadNote',
-        entityId: note.id,
+    this.prisma.activityEvent
+      .deleteMany({
+        where: {
+          organisationId: user.organisationId,
+          entityType: 'LeadNote',
+          entityId: note.id,
+        },
       })
       .catch(() => undefined);
 
-    return note;
+    return { id: note.id, deleted: true as const };
+  }
+
+  /**
+   * The most recent call on this customer — "when did we last speak to them?"
+   *
+   * On the summary card rather than only in the timeline, because that is the
+   * question a manager opens a customer to answer and it should not cost them a
+   * tab and a scroll.
+   *
+   * TWO queries, not one ordered by a coalesce. A call logged before this column
+   * existed has `occurredAt` NULL and is dated by when it was typed; a call
+   * logged since is dated by when it happened. No single `ORDER BY` puts those
+   * two on one scale (`NULLS LAST` buries yesterday's untyped call under last
+   * month's stated one), so each is asked for separately and the later of the two
+   * wins — which is exact, rather than nearly right over a window.
+   */
+  private async lastCallFor(user: AuthUser, partyId: string) {
+    const reach: Prisma.LeadNoteWhereInput = {
+      organisationId: user.organisationId,
+      kind: CALL_NOTE_KIND,
+      OR: [{ partyId }, { lead: { partyId } }],
+    };
+
+    const [stated, undated] = await Promise.all([
+      this.prisma.leadNote.findFirst({
+        where: { ...reach, occurredAt: { not: null } },
+        orderBy: { occurredAt: 'desc' },
+        select: NOTE_FIELDS,
+      }),
+      this.prisma.leadNote.findFirst({
+        where: { ...reach, occurredAt: null },
+        orderBy: { createdAt: 'desc' },
+        select: NOTE_FIELDS,
+      }),
+    ]);
+
+    const candidates = [stated, undated].filter((n): n is NonNullable<typeof n> => !!n);
+    if (candidates.length === 0) return null;
+    const latest = candidates.reduce((best, n) =>
+      effectiveNoteDate(n).getTime() > effectiveNoteDate(best).getTime() ? n : best,
+    );
+
+    return {
+      id: latest.id,
+      /** When the call happened, as somebody stated it. */
+      at: effectiveNoteDate(latest),
+      /**
+       * False when nobody ever stated a date and this is the moment the row was
+       * typed instead. The screen says so out loud — an inferred date presented
+       * as a measured one is the thing this codebase refuses to do.
+       */
+      dateStated: latest.occurredAt != null,
+      text: latest.text,
+      direction: latest.callDirection,
+      disposition: latest.callDisposition,
+      authorName: latest.authorName,
+      onLead: latest.leadId != null,
+    };
+  }
+
+  /**
+   * May this caller correct that note? The author, or a store manager and above.
+   *
+   * No `@Roles()` on the controller, as with adding one: a salesperson already
+   * logs a call on a lead through `POST /leads/:id/activities` with no rank
+   * required, and making the same act legal on an opportunity and illegal on the
+   * person would be an arbitrary line. What rank buys is other people's rows.
+   */
+  private mayEditNote(user: AuthUser, authorId: string | null): boolean {
+    if (authorId && authorId === user.id) return true;
+    return ROLE_RANK[user.role] >= ROLE_RANK.store_manager;
+  }
+
+  /**
+   * The note behind an edit or a delete, with the party's branch for its
+   * re-projection — or a 404 if this caller cannot reach the customer, and a 403
+   * if they can read the note but may not change it.
+   *
+   * ## Why this is scoped harder than reading one
+   *
+   * `readableParty` alone is the wrong gate for a WRITE. For anybody who is not
+   * sales-scoped it is `{ organisationId }` and nothing else, so with
+   * `mayEditNote` passing every store manager and above, the Bandra manager
+   * could delete a call a Kala Ghoda salesperson logged on a Kala Ghoda
+   * customer — the row gone, its timeline event gone with it, and
+   * `party-history`'s count for that person quietly smaller. Multi-store is
+   * first-class here (CLAUDE.md): a branch's record of its own conversations is
+   * not another branch's to rewrite.
+   *
+   * So the party lookup is narrowed to the caller's branches, the way
+   * `directoryScope` narrows the customer directory — but through
+   * `storeOrUnbranchedFilter`, which keeps a customer with NO branch reachable.
+   * `directoryScope`'s stricter half would have made every note on the ~400
+   * unbranched customers uneditable by anybody below head office, including by
+   * the person who wrote it, and an uncorrectable wrong call date is the failure
+   * the edit path exists to prevent. An unbranched customer is not AT another
+   * branch, so a branch scope has nothing to exclude there.
+   *
+   * No store HEADER is consulted on purpose. The header is the branch picker's
+   * current choice, and narrowing by it would mean head office with "Bandra"
+   * selected could not correct a note on a Kala Ghoda customer whose page they
+   * are looking at — a write addressed by customer id is about that customer,
+   * not about whatever the picker happens to say.
+   *
+   * `mayEditNote` stays the second gate: this decides WHOSE customers, that
+   * decides whose rows.
+   */
+  private async loadEditableNote(user: AuthUser, partyId: string, noteId: string) {
+    const party = await this.prisma.party.findFirst({
+      where: {
+        id: partyId,
+        organisationId: user.organisationId,
+        AND: [
+          this.scope.storeOrUnbranchedFilter(user),
+          // A salesperson's own book of work, on top of the branch — the same
+          // pair `PartiesService.exportXlsx` ANDs together. Pushed into `AND`
+          // because both fragments carry a top-level `OR` of their own.
+          ...(isSalesScoped(user) ? [partyWorkedBy(user.id)] : []),
+        ],
+      },
+      select: { id: true, storeId: true },
+    });
+    if (!party) throw new NotFoundException('Customer not found');
+
+    const note = await this.prisma.leadNote.findFirst({
+      // Addressed through the customer on purpose: a note id alone would be a
+      // way to edit a row belonging to somebody this caller cannot read.
+      where: {
+        id: noteId,
+        organisationId: user.organisationId,
+        OR: [{ partyId }, { lead: { partyId } }],
+      },
+      select: NOTE_FIELDS,
+    });
+    if (!note) throw new NotFoundException('Note not found');
+
+    if (!this.mayEditNote(user, note.authorId)) {
+      throw new ForbiddenException(
+        'This was written by a colleague. Ask your store manager to correct it.',
+      );
+    }
+
+    return { note, storeId: party.storeId };
+  }
+
+  /**
+   * Put a note on the customer's timeline. Best effort, like every other
+   * activity write: the note is already saved and a timeline failure must not
+   * undo it.
+   *
+   * A call projects as `call.noted` with `occurredAt` set to the date of the
+   * CALL, not the moment of writing — which is what puts it in the right place
+   * in "past conversations", since the timeline orders by `occurredAt`.
+   */
+  private projectNote(
+    user: AuthUser,
+    note: {
+      id: string;
+      kind: string;
+      text: string;
+      createdAt: Date;
+      occurredAt: Date | null;
+      callDirection: string | null;
+      callDisposition: string | null;
+      partyId: string | null;
+      leadId: string | null;
+    },
+    storeId: string | null,
+  ): void {
+    const isCall = note.kind === CALL_NOTE_KIND;
+    this.activity
+      .recordFor(user, {
+        type: isCall ? CALL_NOTE_EVENT_TYPE : 'customer.note',
+        summary: isCall ? callNoteSummary(note) : plainNoteSummary(note.text),
+        partyId: note.partyId,
+        leadId: note.leadId,
+        storeId: storeId ?? undefined,
+        channel: isCall ? CALL_NOTE_CHANNEL : undefined,
+        occurredAt: effectiveNoteDate(note),
+        entityType: 'LeadNote',
+        entityId: note.id,
+        ...(isCall
+          ? {
+              // So a reader of the raw event can still tell a stated call date
+              // from the moment it was written up, without loading the note.
+              metadata: {
+                loggedAt: note.createdAt.toISOString(),
+                dateStated: note.occurredAt != null,
+                ...(note.callDirection ? { direction: note.callDirection } : {}),
+                ...(note.callDisposition ? { disposition: note.callDisposition } : {}),
+              },
+            }
+          : {}),
+      })
+      .catch(() => undefined);
   }
 
   private async assertOwned(

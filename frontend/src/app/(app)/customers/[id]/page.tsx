@@ -16,6 +16,7 @@ import {
   RotateCcw,
   ShoppingBag,
   Sparkles,
+  StickyNote,
   Store as StoreIcon,
   Ticket,
   UserRound,
@@ -28,7 +29,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useCustomer360, type TimelineEvent } from "@/lib/queries/crm";
+import { useCustomer360, useCustomerTimeline, type TimelineEvent } from "@/lib/queries/crm";
 import {
   useConfigBootstrap,
   useRecordProvenance,
@@ -41,6 +42,7 @@ import { DeleteContactButton } from "@/components/crm/delete-contact-button";
 import { RequestDeletionButton } from "@/components/crm/request-deletion-button";
 import { PartyTagsField } from "@/components/crm/lead-tags-field";
 import { QualificationPanel } from "@/components/crm/qualification-panel";
+import { CallingsCard, lastSpokeLine } from "@/components/crm/callings-section";
 import { formatINR } from "@/lib/format";
 
 /**
@@ -71,7 +73,28 @@ const TIMELINE_ICONS: Record<string, typeof UserRound> = {
   "conversation.handoff": Ticket,
   "quote.created": FileText,
   "return.created": RotateCcw,
+  /*
+   * Calls and notes used to fall through to the fallback and render as a
+   * CALENDAR — so a logged call looked like a diary entry, which is the one
+   * thing it is not. `call.noted` is a manually logged call (a remark and a
+   * date); `call.logged` is the calling workspace's own, with a duration and a
+   * disposition behind it. Both are calls to a reader, so both get the phone.
+   */
+  "call.noted": Phone,
+  "call.logged": Phone,
+  "customer.note": StickyNote,
 };
+
+/**
+ * Every kind of call: `call.noted` (logged by hand, with a stated date) and
+ * `call.logged` (the calling workspace's, with a duration behind it). A reader
+ * looking for "did we ring her?" does not care which wrote the row.
+ *
+ * Spelled out rather than matched as a `call.` prefix because the server filters
+ * on an exact list — which is the point: the Calls view is fetched, not sifted
+ * out of the fifty events the profile happens to carry.
+ */
+const CALL_EVENT_TYPES = ["call.noted", "call.logged"];
 
 function timelineIcon(type: string) {
   if (TIMELINE_ICONS[type]) return TIMELINE_ICONS[type];
@@ -92,7 +115,26 @@ export default function Customer360Page({
   const { data: config } = useConfigBootstrap();
   const label = useTermLabel(config);
   const [tab, setTab] = useState("timeline");
-  const [timelineFilter, setTimelineFilter] = useState<"all" | "whatsapp" | "sales" | "visits">("all");
+  const [timelineFilter, setTimelineFilter] = useState<
+    "all" | "whatsapp" | "sales" | "visits" | "calls"
+  >("all");
+  /*
+   * The Calls view is its own request, and only while it is the view.
+   *
+   * Every other chip narrows the fifty events the profile already carries,
+   * which is fine for them: a WhatsApp message or a sale is dated when it
+   * happened AND written then, so recent events are recent rows. A logged call
+   * is not — it is dated when the call happened. A manager writing up a call
+   * from three months ago produces an event three months back, outside the
+   * newest fifty, and the chip showed an empty state under copy promising
+   * "Calls sit at the date they happened". Asking the server for the calls is
+   * the only way the limit lands on the rows being looked for.
+   */
+  const callsFromServer = useCustomerTimeline(id, {
+    types: CALL_EVENT_TYPES,
+    limit: 50,
+    enabled: timelineFilter === "calls",
+  });
 
   if (isLoading) {
     return (
@@ -209,6 +251,18 @@ export default function Customer360Page({
           <Stat label="Purchases" value={String(summary.saleCount)} />
           <Stat label="Visits" value={String(summary.visitCount)} />
           <Stat label="Leads" value={String(summary.leadCount)} />
+          {/*
+            "When did we last speak to them?" — the question a manager opens a
+            customer to answer, so it is on the card rather than three scrolls
+            into the timeline. `lastSpokeLine` says out loud when the date is
+            only the date somebody wrote the call up, because a backdated call
+            shown as a measured one is a number reported as something it is not.
+          */}
+          <Stat
+            label="Last call"
+            value={lastSpokeLine(summary.lastCall)}
+            hint={summary.lastCall?.text}
+          />
           <p className="col-span-full text-xs text-muted-foreground">{summary.scopeNote}</p>
         </CardContent>
       </Card>
@@ -274,16 +328,37 @@ export default function Customer360Page({
               <div>
                 <CardTitle className="text-base">Omnichannel Journey & History</CardTitle>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  Showing {timelineFilter === "all" ? "all events" : timelineFilter} across WhatsApp, calls, showroom visits, and sales.
+                  Showing {timelineFilter === "all" ? "all events" : timelineFilter} across WhatsApp,
+                  calls, showroom visits, and sales. Calls sit at the date they happened, not the
+                  date they were written up.
                 </p>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
                     { id: "all", label: "All Activity" },
                     { id: "whatsapp", label: "💬 WhatsApp" },
                     { id: "sales", label: "🛍️ Sales & Quotes" },
-                    { id: "visits", label: "🏬 Visits & Calls" },
+                    /*
+                      "Visits & Leads", because that is what it matches. It was
+                      relabelled to "Visits" alone when Calls moved out, and
+                      lead events then sat under a label that no longer
+                      mentioned them — on a screen whose Leads tab calls them
+                      leads. Narrowing the filter instead would have left lead
+                      events reachable from no chip but All.
+                    */
+                    { id: "visits", label: "🏬 Visits & Leads" },
+                    /*
+                      Calls, on their own chip.
+
+                      They used to share "Visits & Calls" with walk-ins and
+                      leads — and matched nothing, because until manual logging
+                      existed the only `call.` event came from the calling
+                      workspace against a Task. Both halves are fixed at once:
+                      the code now emits `call.noted`, and "when did we last
+                      speak to them" is one tap instead of a scan.
+                    */
+                    { id: "calls", label: "📞 Calls" },
                   ] as const
                 ).map((f) => (
                   <button
@@ -303,7 +378,41 @@ export default function Customer360Page({
             </CardHeader>
             <CardContent>
               {(() => {
-                const events = data.timeline.filter((e) => {
+                /*
+                 * The Calls view reads its own query; every other view narrows
+                 * the profile's own fifty events. See `callsFromServer` for why
+                 * calls cannot be narrowed out of that list.
+                 */
+                const servedByQuery = timelineFilter === "calls";
+                if (servedByQuery && callsFromServer.isLoading) {
+                  return <p className="py-6 text-center text-sm text-muted-foreground">Loading…</p>;
+                }
+                if (servedByQuery && callsFromServer.isError) {
+                  return (
+                    <p className="py-6 text-center text-sm text-destructive">
+                      Could not load the calls on this customer.
+                    </p>
+                  );
+                }
+                const source = servedByQuery
+                  ? (callsFromServer.data?.events ?? [])
+                  : data.timeline;
+                /*
+                 * Ordered by `occurredAt` — WHEN THE THING HAPPENED — newest
+                 * first, which for a logged call is the date of the call and not
+                 * the date somebody typed it up. The server already returns this
+                 * order; it is restated here because this screen's correctness
+                 * depends on it and the one sentence of UI copy above promises
+                 * it. A call written up three days late belongs three days back.
+                 */
+                const byEventDate = [...source].sort(
+                  (a, b) => new Date(b.occurredAt).getTime() - new Date(a.occurredAt).getTime(),
+                );
+                const events = byEventDate.filter((e) => {
+                  // Already filtered by the database, on the exact types asked
+                  // for — filtering again here would only be a second place to
+                  // get the list of call types wrong.
+                  if (servedByQuery) return true;
                   if (timelineFilter === "all") return true;
                   if (timelineFilter === "whatsapp")
                     return e.type.startsWith("message.") || e.type.includes("conversation");
@@ -315,18 +424,18 @@ export default function Customer360Page({
                       e.type.startsWith("return.")
                     );
                   if (timelineFilter === "visits")
-                    return (
-                      e.type.startsWith("visit.") ||
-                      e.type.startsWith("lead.") ||
-                      e.type.startsWith("call.")
-                    );
+                    return e.type.startsWith("visit.") || e.type.startsWith("lead.");
                   return true;
                 });
                 return events.length === 0 ? (
                   <EmptyState
-                    icon={CalendarDays}
-                    title="No events in this view"
-                    description={`No ${timelineFilter === "all" ? "activity" : timelineFilter} records found for this customer.`}
+                    icon={servedByQuery ? Phone : CalendarDays}
+                    title={servedByQuery ? "No calls on record" : "No events in this view"}
+                    description={
+                      servedByQuery
+                        ? "Nobody has logged a call with this customer. A call logged on the Conversations tab shows here at the date it happened."
+                        : `No ${timelineFilter === "all" ? "activity" : timelineFilter} records found for this customer.`
+                    }
                   />
                 ) : (
                   <ol className="space-y-4">
@@ -591,7 +700,19 @@ export default function Customer360Page({
           </div>
         </TabsContent>
 
-        <TabsContent value="conversations" className="mt-4">
+        <TabsContent value="conversations" className="mt-4 space-y-4">
+          {/*
+            Calls first, because this tab is the "past conversations" the client
+            went looking in and could not find them — a phone call is a
+            conversation, and until now the only thing listed here was a link to
+            a WhatsApp thread. Logging one from here is the same gesture as from
+            the inbox panel: the same dialog, the same endpoint.
+          */}
+          <Card>
+            <CardContent className="pt-6">
+              <CallingsCard partyId={customer.id} customerName={customer.name} />
+            </CardContent>
+          </Card>
           <Card>
             <CardContent className="pt-6">
               {data.conversations.length === 0 ? (
@@ -647,11 +768,21 @@ export default function Customer360Page({
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, hint }: { label: string; value: string; hint?: string | null }) {
   return (
     <div>
       <p className="text-xs uppercase tracking-wide text-muted-foreground">{label}</p>
-      <p className="text-lg font-semibold">{value}</p>
+      {/* `text-base` when the value is a sentence rather than a figure: "Last
+          call" reads "Yesterday, 2 Dec 2026", which at `text-lg` wrapped into
+          three lines and made the row of numbers beside it look broken. */}
+      <p className={value.length > 12 ? "text-base font-semibold" : "text-lg font-semibold"}>
+        {value}
+      </p>
+      {hint ? (
+        <p className="mt-0.5 line-clamp-2 text-xs text-muted-foreground" title={hint}>
+          {hint}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -663,6 +794,24 @@ function TimelineRow({ event }: { event: TimelineEvent }) {
   const icon = createElement(timelineIcon(event.type), {
     className: "h-4 w-4 text-muted-foreground",
   });
+
+  /*
+   * A manually logged call carries BOTH dates: the date of the call, which is
+   * what the row is placed at, and the moment somebody wrote it up. When they
+   * differ, say so — a manager reading "2 Dec" needs to know whether that is
+   * when the call happened or when the note was typed, and this is the only
+   * place the difference is visible. `dateStated: false` means nobody gave a
+   * call date at all, so the stamp is only the typing time and is labelled as
+   * such rather than passed off as the call.
+   */
+  const meta = (event.metadata ?? {}) as { loggedAt?: string; dateStated?: boolean };
+  const loggedLater =
+    event.type === "call.noted" &&
+    meta.dateStated === true &&
+    typeof meta.loggedAt === "string" &&
+    new Date(meta.loggedAt).toDateString() !== new Date(event.occurredAt).toDateString();
+  const dateUnstated = event.type === "call.noted" && meta.dateStated === false;
+
   return (
     <li className="flex gap-3">
       <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border bg-muted">
@@ -674,6 +823,10 @@ function TimelineRow({ event }: { event: TimelineEvent }) {
           {new Date(event.occurredAt).toLocaleString()}
           {event.store ? ` · ${event.store.name}` : ""}
           {event.actorUser ? ` · ${event.actorUser.name}` : ""}
+          {loggedLater
+            ? ` · written up ${new Date(meta.loggedAt as string).toLocaleDateString()}`
+            : ""}
+          {dateUnstated ? " · no call date given" : ""}
         </p>
       </div>
       <Separator orientation="vertical" className="hidden" />

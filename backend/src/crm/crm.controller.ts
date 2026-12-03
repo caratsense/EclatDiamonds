@@ -35,6 +35,7 @@ import {
   ReplyDto,
   ResolveCustomerDto,
   UpdateConversationDto,
+  UpdateCustomerNoteDto,
   UpsertStageDto,
 } from './dto/crm.dto';
 
@@ -93,19 +94,93 @@ export class CrmCustomersController {
    *
    * Includes notes left on any of their leads, so this is the whole picture and
    * not only the notes somebody happened to write from this screen.
+   *
+   * `kind=call` is how the Callings card asks for the calls and nothing else.
+   * Filtered in the database rather than by the caller, because the page limit
+   * has to apply to the rows that were asked for — see `notesFor` for the
+   * "No calls logged" a customer with sixty newer notes used to get.
    */
   @Get(':id/notes')
-  notes(@CurrentUser() user: AuthUser, @Param('id') id: string, @Query('limit') limit?: string) {
-    return this.customers.notesFor(user, id, limit ? Number(limit) : undefined);
+  notes(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Query('limit') limit?: string,
+    @Query('kind') kind?: string,
+  ) {
+    return this.customers.notesFor(user, id, limit ? Number(limit) : undefined, kind);
   }
 
+  /**
+   * Write a note, or — with `kind: 'call'` — log a call that has already
+   * happened, on the date it happened.
+   *
+   * No `@Roles()`, deliberately. The client said "where manager can put date of
+   * call", but a salesperson already logs a call on a lead through
+   * `POST /leads/:id/activities` with no rank required, and narrowing this one
+   * would make the same act legal on an opportunity and illegal on the person
+   * it was made to. Scope comes from the customer instead: `readableParty` lets
+   * a salesperson log against their own book of work and nobody else's.
+   */
   @Post(':id/notes')
   addNote(
     @CurrentUser() user: AuthUser,
     @Param('id') id: string,
     @Body() body: CreateCustomerNoteDto,
   ) {
-    return this.customers.addNote(user, id, { text: body.text, kind: body.kind ?? 'note' });
+    return this.customers.addNote(user, id, {
+      text: body.text,
+      kind: body.kind ?? 'note',
+      // Parsed here rather than in the DTO: the DTO's job is to refuse a date
+      // that cannot be true, and it has already done it.
+      occurredAt: body.occurredAt ? new Date(body.occurredAt) : null,
+      callDirection: body.callDirection ?? null,
+      callDisposition: body.callDisposition ?? null,
+    });
+  }
+
+  /**
+   * Correct a mistyped call or note.
+   *
+   * Addressed through the customer, not by note id alone, so the same
+   * reachability rule that governs reading one governs changing it. The author
+   * may fix their own; a store manager and above may fix a colleague's.
+   */
+  @Patch(':id/notes/:noteId')
+  updateNote(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Param('noteId') noteId: string,
+    @Body() body: UpdateCustomerNoteDto,
+  ) {
+    return this.customers.updateNote(user, id, noteId, {
+      text: body.text,
+      // Three states, not two. `undefined` leaves the stated date alone, a date
+      // sets it, and an explicit `null` CLEARS it — a date typed onto a note
+      // that genuinely has none is otherwise permanent, and the note goes on
+      // claiming a stated call date nobody ever stated. `body.occurredAt ? …`
+      // collapsed null into "leave alone", which is the same mistake
+      // `callDirection` below carries a comment about.
+      occurredAt:
+        body.occurredAt === undefined
+          ? undefined
+          : body.occurredAt === null
+            ? null
+            : new Date(body.occurredAt),
+      // `null` is a real value here (clear the direction), so `?? undefined`
+      // would be wrong: it would collapse "remove this" into "leave it alone".
+      callDirection: body.callDirection,
+      callDisposition: body.callDisposition,
+    });
+  }
+
+  /** Remove a call or note that should never have been written. */
+  @Delete(':id/notes/:noteId')
+  deleteNote(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Param('noteId') noteId: string,
+  ) {
+    return this.customers.deleteNote(user, id, noteId);
   }
 
   @Get(':id/contacts')

@@ -2,6 +2,7 @@ import {
   IsBoolean,
   IsIn,
   IsInt,
+  IsISO8601,
   IsOptional,
   IsString,
   Matches,
@@ -9,8 +10,17 @@ import {
   MaxLength,
   Min,
   MinLength,
+  registerDecorator,
+  ValidateIf,
+  ValidationOptions,
 } from 'class-validator';
 import { IsRealName } from '../../common/contact.util';
+import {
+  CALL_DATE_FLOOR,
+  CALL_DIRECTIONS,
+  CALL_NOTE_KIND,
+  isStatedCallDateAllowed,
+} from '../call-note';
 
 /**
  * CRM DTOs (Phase A3). No class here accepts an `organisationId` — the tenant is
@@ -258,19 +268,174 @@ export class BackfillIdentityDto {
 }
 
 /**
- * A note about a customer.
+ * The kinds a note about a customer may be.
+ *
+ * Exported because `notesFor` validates the `kind` query filter against it:
+ * one vocabulary, or the filter and the writes could disagree about what a
+ * 'call' is spelled like.
+ */
+export const NOTE_KINDS = ['note', 'call', 'visit', 'whatsapp'];
+
+/**
+ * The stated date of the event is one somebody could actually have lived
+ * through — neither in the future nor before this business kept records.
+ *
+ * Server-side and not only in the form, because the form is the one layer a
+ * client can skip: the date is what makes a logged call auditable, and a call
+ * dated next Tuesday is not a record of anything. Nor is one dated 1899 —
+ * that was accepted, and it writes an `ActivityEvent` at that instant, which
+ * then sits at the bottom of the customer's timeline for ever and drags any
+ * "earliest contact" answer back a century. The rule itself lives in
+ * call-note.ts — see `isStatedCallDateAllowed` for why the upper bound is
+ * stated in calendar days rather than as `> Date.now()`, and for where the
+ * floor comes from.
+ */
+function IsNotFutureDate(options?: ValidationOptions) {
+  return function (object: object, propertyName: string) {
+    registerDecorator({
+      name: 'isNotFutureDate',
+      target: object.constructor,
+      propertyName,
+      options: {
+        message: `must be a real date between ${CALL_DATE_FLOOR} and today`,
+        ...options,
+      },
+      validator: {
+        validate(value: unknown) {
+          if (typeof value !== 'string') return false;
+          return isStatedCallDateAllowed(new Date(value), new Date());
+        },
+      },
+    });
+  };
+}
+
+/**
+ * Call fields belong to a call.
+ *
+ * A direction on a WhatsApp note or a disposition on a visit would be a column
+ * nothing can read back meaningfully, and `party-history` and any later call
+ * report would have to guess which kinds to trust. Refused at the door with a
+ * 400 that names the field, rather than written and quietly ignored.
+ */
+function OnlyOnCallKind(options?: ValidationOptions) {
+  return function (object: object, propertyName: string) {
+    registerDecorator({
+      name: 'onlyOnCallKind',
+      target: object.constructor,
+      propertyName,
+      options: { message: `only applies to a note of kind '${CALL_NOTE_KIND}'`, ...options },
+      validator: {
+        validate(value: unknown, args) {
+          if (value === undefined || value === null) return true;
+          return (args?.object as { kind?: string })?.kind === CALL_NOTE_KIND;
+        },
+      },
+    });
+  };
+}
+
+/**
+ * A note about a customer — and, with `kind: 'call'`, a logged phone call.
  *
  * `kind` reuses the lead note's own vocabulary rather than introducing a second
  * one: a visit logged against a person and a visit logged against a lead are the
  * same event, and two spellings of it would split every later report.
+ *
+ * `occurredAt` is what the client asked for ("a manager can put date of call").
+ * Optional on every kind, because a note typed about today needs no date and the
+ * thousands already written carry none — see LeadNote.occurredAt.
  */
 export class CreateCustomerNoteDto {
+  /*
+   * `@Matches(/\S/)` beside `@MinLength(1)`, because a remark is REQUIRED and a
+   * space satisfies a length check. A call row whose text is "   " is a call
+   * nobody can read back, which is worse than no row at all — the manager
+   * believes it was written up.
+   */
   @IsString()
   @MinLength(1)
   @MaxLength(2000)
+  @Matches(/\S/, { message: 'text must say something' })
   text!: string;
 
   @IsOptional()
-  @IsIn(['note', 'call', 'visit', 'whatsapp'])
+  @IsIn(NOTE_KINDS)
   kind?: string;
+
+  /**
+   * When the call (or visit) actually happened. ISO 8601; the form sends a plain
+   * `YYYY-MM-DD` and defaults it to today.
+   */
+  @IsOptional()
+  @IsISO8601()
+  @IsNotFutureDate()
+  occurredAt?: string;
+
+  @IsOptional()
+  @IsIn(CALL_DIRECTIONS)
+  @OnlyOnCallKind()
+  callDirection?: string;
+
+  /**
+   * What the call came to, in the tenant's own words. Free text for the reason
+   * `LogCallDto.disposition` gives: the vocabulary is a tenant decision, and an
+   * enum would need a migration per customer.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  @OnlyOnCallKind()
+  callDisposition?: string;
+}
+
+/**
+ * Fix a mistyped call or note.
+ *
+ * Only the three things a person can get wrong when writing one up: what was
+ * said, when it happened, and how it went. The kind is NOT editable — a note
+ * turning into a call afterwards would move an event onto the timeline under a
+ * type no report counted it under, and re-logging it is one click.
+ *
+ * Because `kind` cannot be sent here, `OnlyOnCallKind` has nothing to read; the
+ * service refuses a call field on a note that is not a call instead.
+ */
+export class UpdateCustomerNoteDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(2000)
+  @Matches(/\S/, { message: 'text must say something' })
+  text?: string;
+
+  /*
+   * Explicitly nullable, like the direction below and for the same reason: a
+   * correction that cannot REMOVE a wrong value is only half an edit. A date
+   * typed by mistake onto a note that genuinely has none was permanent, and the
+   * note then claimed a stated call date nobody ever stated — the `dateStated`
+   * distinction defeated from the other side. `null` clears it; omitting the
+   * field leaves it alone.
+   */
+  @IsOptional()
+  @ValidateIf((o) => o.occurredAt !== null)
+  @IsISO8601()
+  @IsNotFutureDate()
+  occurredAt?: string | null;
+
+  /*
+   * Explicitly nullable, unlike on the create: a correction that cannot REMOVE
+   * a wrong direction is only half an edit, and "we called them" left standing
+   * on a call they made to us is the kind of small untruth a report later adds
+   * up. `null` clears it; omitting the field leaves it alone.
+   */
+  @IsOptional()
+  @ValidateIf((o) => o.callDirection !== null)
+  @IsIn(CALL_DIRECTIONS)
+  callDirection?: string | null;
+
+  /** An empty string clears it, which is why there is no `@MinLength` here. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  callDisposition?: string;
 }

@@ -1815,12 +1815,41 @@ model LeadNote {
   text       String
   createdAt  DateTime @default(now())
 
+  /// When the thing described here actually HAPPENED, as a person stated it.
+  ///
+  /// `createdAt` is when the row was typed and must keep meaning only that: a
+  /// manager logging Monday's call on Wednesday needs both facts, and the audit
+  /// value of `createdAt` is precisely that the person writing cannot move it.
+  ///
+  /// Nullable with no backfill: NULL means nobody stated a date, which is true
+  /// of every note written before this column existed. Readers take
+  /// `occurredAt ?? createdAt` — see `effectiveNoteDate` in src/crm/call-note.ts,
+  /// which is the only place that fallback is spelled out.
+  occurredAt DateTime?
+
+  /// 'inbound' (they rang us) | 'outbound' (we rang them). Same two words as
+  /// `CallLog.direction`, because it is the same fact about the same event.
+  ///
+  /// Prefixed `call` where `CallLog.direction` is not, because this table is
+  /// generic: a note, a visit and a WhatsApp message all live here and none of
+  /// them has a direction to state. NULL on every kind but 'call'.
+  callDirection    String?
+  /// What the call came to, in the tenant's own words ("connected", "no answer",
+  /// "switched off"). Free text rather than an enum for the reason `LogCallDto`
+  /// gives for `disposition`: the vocabulary is a tenant decision, and an enum
+  /// would need a migration per customer. Same name as `CallLog.disposition`
+  /// would be ideal, but `callDisposition` keeps the call-only prefix honest.
+  callDisposition  String?
+
   lead   Lead?  @relation(fields: [leadId], references: [id], onDelete: Cascade)
   party  Party? @relation(fields: [partyId], references: [id], onDelete: Cascade)
   author User?  @relation(fields: [authorId], references: [id])
 
   @@index([leadId])
   @@index([partyId, createdAt])
+  /// "When did we last speak to them?" — asked on every customer profile open,
+  /// so it is an indexed question rather than a scan of the person's notes.
+  @@index([partyId, kind, occurredAt])
   @@index([organisationId])
 }
 

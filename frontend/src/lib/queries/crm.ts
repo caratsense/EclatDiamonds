@@ -48,6 +48,24 @@ export interface TimelineEvent {
   metadata?: Record<string, unknown> | null;
 }
 
+/** The most recent logged call on a customer, for the summary card. */
+export interface LastCall {
+  id: string;
+  /** When the call happened. */
+  at: string;
+  /**
+   * False when nobody ever stated a date and `at` is the moment the row was
+   * typed instead. The screen says so out loud — an inferred date shown as a
+   * measured one is exactly what this codebase refuses to do.
+   */
+  dateStated: boolean;
+  text: string;
+  direction: string | null;
+  disposition: string | null;
+  authorName: string | null;
+  onLead: boolean;
+}
+
 export interface Customer360 {
   customer: {
     id: string;
@@ -76,6 +94,12 @@ export interface Customer360 {
     totalPaid: string;
     firstSeen: string;
     lastActivityAt: string | null;
+    /**
+     * The most recent logged call — "when did we last speak to them?" on the
+     * summary card, so it does not cost a tab and a scroll. Null when nobody has
+     * logged one, which is a real answer and not a zero.
+     */
+    lastCall: LastCall | null;
   };
   leads: {
     id: string;
@@ -252,33 +276,167 @@ export interface CustomerNote {
   id: string;
   kind: string;
   text: string;
+  /** When the row was TYPED. Not the same thing as when the call happened. */
   createdAt: string;
+  /**
+   * When the event this note describes actually happened, as somebody stated
+   * it. Null means nobody stated one — true of every note written before the
+   * field existed — and readers fall back to `createdAt` rather than treating
+   * the absence as a date.
+   */
+  occurredAt: string | null;
+  /** 'inbound' (they rang us) | 'outbound' (we rang them). Only ever on a call. */
+  callDirection: string | null;
+  /** What the call came to, in the tenant's own words. Only ever on a call. */
+  callDisposition: string | null;
   /** Denormalised at write time, so it survives the author leaving. */
   authorName: string | null;
+  partyId: string | null;
   leadId: string | null;
   /** True when it was written against one opportunity rather than the person. */
   onLead: boolean;
+  /**
+   * Whether THIS caller may correct it — the author, or a store manager and
+   * above. Decided by the server so the screen never has to guess and then show
+   * a button that comes back 403.
+   */
+  canEdit: boolean;
 }
 
-/** Notes about this customer, including any left on their leads. Newest first. */
-export function useCustomerNotes(partyId: string | null) {
+/**
+ * Notes about this customer, including any left on their leads. Newest first by
+ * the date of the EVENT — so a call written up three days late comes back three
+ * days back, where a reader expects to find it.
+ *
+ * `kind` narrows it in the DATABASE, which is the only place it can be narrowed
+ * honestly: the response is one page of fifty, and sifting calls out of that
+ * page client-side is how the Callings card told a repeat customer's manager
+ * "No calls logged" while the summary card above it read "Last call — 14 Nov".
+ * Sixty plain notes typed since that call had filled the page.
+ */
+export function useCustomerNotes(partyId: string | null, opts: { kind?: string } = {}) {
+  const { kind } = opts;
   return useQuery({
-    queryKey: ["crm", "customer-notes", partyId],
+    // `kind` is part of the key: two different filters are two different lists,
+    // and one must not be served from the other's cache. A mutation invalidates
+    // `["crm", "customer-notes", partyId]`, which is a prefix of both.
+    queryKey: ["crm", "customer-notes", partyId, kind ?? "all"],
     enabled: !!partyId,
     queryFn: async () =>
-      (await api.get<CustomerNote[]>(`/crm/customers/${partyId}/notes`)).data,
+      (
+        await api.get<CustomerNote[]>(`/crm/customers/${partyId}/notes`, {
+          params: kind ? { kind } : undefined,
+        })
+      ).data,
   });
+}
+
+/**
+ * The customer's timeline, asked for directly rather than read off the 360
+ * payload.
+ *
+ * WHY IT EXISTS: the 360 payload carries the newest FIFTY events, and the
+ * screen's chips filtered that truncated list. A call logged today for a day
+ * three months ago is projected at the date it happened, so it falls outside
+ * those fifty — and tapping "📞 Calls" showed an empty state under copy
+ * promising "Calls sit at the date they happened". The events were there; the
+ * page had just never asked for them. `types` is matched exactly server-side,
+ * so the filter happens where the fifty-row limit is applied.
+ */
+export function useCustomerTimeline(
+  partyId: string | null,
+  opts: { types?: string[]; limit?: number; enabled?: boolean } = {},
+) {
+  const { types, limit, enabled = true } = opts;
+  const storeKey = useStoreKey();
+  return useQuery({
+    queryKey: ["crm", "customer-timeline", partyId, types?.join(",") ?? "all", limit ?? 50, storeKey],
+    enabled: !!partyId && enabled,
+    queryFn: async () =>
+      (
+        await api.get<{ events: TimelineEvent[]; nextCursor: string | null }>(
+          `/crm/customers/${partyId}/timeline`,
+          { params: { ...(types?.length ? { types: types.join(",") } : {}), ...(limit ? { limit } : {}) } },
+        )
+      ).data,
+  });
+}
+
+/** What a write to `/notes` may carry. `occurredAt` is a plain `YYYY-MM-DD`. */
+export interface CustomerNoteInput {
+  text: string;
+  kind?: string;
+  occurredAt?: string;
+  callDirection?: string;
+  callDisposition?: string;
 }
 
 export function useAddCustomerNote(partyId: string | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (input: { text: string; kind?: string }) =>
+    mutationFn: async (input: CustomerNoteInput) =>
       (await api.post<CustomerNote>(`/crm/customers/${partyId}/notes`, input)).data,
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["crm", "customer-notes", partyId] });
-      // The note also lands on the customer's timeline.
+      // The note also lands on the customer's timeline — and a logged call moves
+      // the "last spoke to them" line on the summary card.
       void qc.invalidateQueries({ queryKey: ["crm", "customer360", partyId] });
+      // The Calls view of the timeline is its own query, so the 360 payload
+      // refreshing is not enough: a call logged from the card has to appear in
+      // the filter the card's own copy points at.
+      void qc.invalidateQueries({ queryKey: ["crm", "customer-timeline", partyId] });
+    },
+  });
+}
+
+/**
+ * Correct a mistyped call or note.
+ *
+ * `kind` is absent on purpose and the server refuses it: a note turning into a
+ * call afterwards would move an event onto the timeline under a type no report
+ * counted it under.
+ */
+export function useUpdateCustomerNote(partyId: string | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      noteId,
+      ...input
+    }: {
+      noteId: string;
+      text?: string;
+      /**
+       * `null` clears the stated date; OMIT the field to leave it alone.
+       *
+       * Omitting matters: a note whose date nobody ever stated is dated by when
+       * it was typed, and sending that inferred date back on an edit of the
+       * REMARK would turn it into a stated one — see `occurredAtForEdit`.
+       */
+      occurredAt?: string | null;
+      /** `null` clears it; omit the field to leave it alone. */
+      callDirection?: string | null;
+      callDisposition?: string;
+    }) =>
+      (await api.patch<CustomerNote>(`/crm/customers/${partyId}/notes/${noteId}`, input)).data,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["crm", "customer-notes", partyId] });
+      void qc.invalidateQueries({ queryKey: ["crm", "customer360", partyId] });
+      void qc.invalidateQueries({ queryKey: ["crm", "customer-timeline", partyId] });
+    },
+  });
+}
+
+export function useDeleteCustomerNote(partyId: string | null) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (noteId: string) =>
+      (await api.delete<{ id: string; deleted: true }>(
+        `/crm/customers/${partyId}/notes/${noteId}`,
+      )).data,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["crm", "customer-notes", partyId] });
+      void qc.invalidateQueries({ queryKey: ["crm", "customer360", partyId] });
+      void qc.invalidateQueries({ queryKey: ["crm", "customer-timeline", partyId] });
     },
   });
 }
