@@ -6,6 +6,8 @@ import { ROLE_LABELS, isAllStoreRole } from '../common/role.util';
 import { describeHistory, partyHistory, removalOutcome } from './party-history';
 import { AuditService } from '../common/audit.service';
 import { addExportAboutSheet, rangeWhere, resolveExportRange } from '../common/export-range';
+import { exportFieldWidth, readExportFormat } from '../common/export-formats';
+import { customerRow, gatherCustomerSignals } from './customer-export';
 import { StoreScopeService } from '../common/store-scope.service';
 import { AuthUser } from '../common/auth-user';
 import { isSalesScoped, partyWorkedBy } from '../common/sales-scope';
@@ -23,6 +25,17 @@ function iso(d: Date | null | undefined): string | null {
 }
 
 const VALID_TYPES = new Set(Object.values(PartyType) as string[]);
+
+/**
+ * Hard ceiling on one customer workbook.
+ *
+ * Lower than the leads export's 50,000 on purpose. A lead row is one scan; a
+ * customer row with the quality columns on it fans out to a dozen batched
+ * aggregates over the same id set, so the ceiling is about what the aggregates
+ * cost rather than about what ExcelJS can hold. 20,000 is more customers than
+ * any branch has added in a month, which is the window this screen is used over.
+ */
+export const CUSTOMER_EXPORT_ROW_LIMIT = 20_000;
 
 export interface PartyFilters {
   q?: string;
@@ -583,6 +596,27 @@ export class PartiesService {
    * The range filters on `createdAt`, the "Added" column: the day the customer
    * entered the directory. Neither bound given is all time, which is what the
    * Excel button did before it asked.
+   *
+   * ## Why the columns are the tenant's now
+   *
+   * This sheet carried the same seven columns since it was written — Name,
+   * Phone, Email, City, Birthday, Anniversary, Added — and on the live database
+   * Email and City are almost always blank, so what the client downloaded was a
+   * phone list with two birthdays on it. Her complaint (2 Dec) was the
+   * thinness: she reconciles it against the "Walkin Register Answers" tab of her
+   * own workbook, which asks twenty-seven things about each person.
+   *
+   * So the shape is hers to declare, through exactly the machinery the Leads and
+   * NPS sheets already use — `Organisation.settings.exportFormats.customers`,
+   * edited in Settings › Export formats. The default is still the seven columns
+   * in their original positions plus five quality ones on the end, because a
+   * download that silently became twenty-six columns wide would be a change
+   * nobody asked for; her register shape is one click away as a preset.
+   *
+   * The org `settings` read is done here rather than through `LeadExportService`
+   * deliberately — `NpsService` does the same. It is one `findUnique`, and
+   * injecting a service for it would mean registering that service in a fourth
+   * module (see the comment on `LeadExportService.format`).
    */
   async exportXlsx(
     user: AuthUser,
@@ -590,53 +624,96 @@ export class PartiesService {
     window: { from?: string; to?: string } = {},
   ): Promise<{ buffer: Buffer; rows: number }> {
     const range = resolveExportRange(window.from, window.to);
+
+    const org = await this.prisma.organisation.findUnique({
+      where: { id: user.organisationId },
+      select: { settings: true },
+    });
+    const format = readExportFormat(org?.settings, 'customers');
+    const chosen = new Set(format.map((c) => c.field));
+    const needs = (field: string) => chosen.has(field);
+
+    const where: Prisma.PartyWhereInput = {
+      organisationId: user.organisationId,
+      AND: [
+        this.directoryScope(user, headerStore),
+        ...(isSalesScoped(user) ? [partyWorkedBy(user.id)] : []),
+      ],
+      archivedAt: null,
+      ...rangeWhere('createdAt', range),
+    };
+
+    /*
+     * Refused, not truncated.
+     *
+     * This used to `take: 10000` and say nothing. With the quality columns that
+     * silence became actively misleading: the rows that fell off the end are
+     * the ones a person was looking for, and the file gives no hint they existed
+     * — exactly the failure the leads export refuses rather than commits.
+     */
+    const total = await this.prisma.party.count({ where });
+    if (total > CUSTOMER_EXPORT_ROW_LIMIT) {
+      throw new BadRequestException(
+        `That range matches ${total.toLocaleString('en-IN')} customers, over the ${CUSTOMER_EXPORT_ROW_LIMIT.toLocaleString('en-IN')} limit for one file. Narrow the date range or pick one store.`,
+      );
+    }
+
     const rows = await this.prisma.party.findMany({
-      where: {
-        organisationId: user.organisationId,
-        AND: [
-          this.directoryScope(user, headerStore),
-          ...(isSalesScoped(user) ? [partyWorkedBy(user.id)] : []),
-        ],
-        archivedAt: null,
-        ...rangeWhere('createdAt', range),
-      },
+      where,
       // The workbook reads in the same order as the screen it came from.
       orderBy: [{ nameGroup: 'asc' }, { name: 'asc' }],
-      take: 10000,
       select: {
-        name: true, phone: true, email: true, city: true,
+        id: true, name: true, phone: true, email: true, city: true,
         birthday: true, anniversary: true, createdAt: true,
+        store: { select: { name: true, timezone: true } },
       },
     });
+
+    /*
+     * One batched read per 2,000 ids per signal GROUP the chosen columns
+     * actually ask for — never a relation sub-select per customer, and never a
+     * read for a signal nothing on the sheet shows. See the header of
+     * `customer-export.ts` for the arithmetic: the twelve-column default costs
+     * four groups, her register preset four, a format that asks for nothing
+     * beyond the customer's own row none, and every box ticked eleven. The
+     * groups run concurrently, so at the 20,000-row ceiling the worst case is
+     * ten round trips deep rather than a hundred and ten.
+     */
+    const signals = await gatherCustomerSignals(
+      this.prisma,
+      user.organisationId,
+      rows.map((r) => r.id),
+      needs,
+    );
+
     const { Workbook } = await import('exceljs');
     const wb = new Workbook();
-    const ws = wb.addWorksheet('Customers');
-    ws.columns = [
-      { header: 'Name', key: 'name', width: 26 },
-      { header: 'Phone', key: 'phone', width: 14 },
-      { header: 'Email', key: 'email', width: 26 },
-      { header: 'City', key: 'city', width: 16 },
-      { header: 'Birthday', key: 'birthday', width: 12 },
-      { header: 'Anniversary', key: 'anniversary', width: 12 },
-      { header: 'Added', key: 'createdAt', width: 12 },
-    ];
+    const ws = wb.addWorksheet('Customers', { views: [{ state: 'frozen', ySplit: 1 }] });
+    ws.columns = format.map((c) => ({
+      header: c.header,
+      key: c.field,
+      width: exportFieldWidth('customers', c.field),
+    }));
     ws.getRow(1).font = { bold: true };
-    const day = (d: Date | null) => (d ? d.toISOString().slice(0, 10) : '');
     for (const r of rows) {
-      ws.addRow({
-        name: r.name, phone: r.phone ?? '', email: r.email ?? '', city: r.city ?? '',
-        birthday: day(r.birthday), anniversary: day(r.anniversary), createdAt: day(r.createdAt),
-      });
+      const row = customerRow(r, signals.get(r.id));
+      ws.addRow(Object.fromEntries(format.map((c) => [c.field, row[c.field] ?? ''])));
     }
+
     // What the file covers, in the file. Archived customers are stated too: the
     // row count will not reconcile against the directory's own total without it.
+    // The columns are stated for the same reason — two downloads of this screen
+    // can now legitimately have different headings.
     addExportAboutSheet(wb, {
       what: 'Customers',
       rangedOn: 'The day the customer was added',
       from: window.from,
       to: window.to,
       rows: rows.length,
-      notes: [['Excludes', 'Archived customers']],
+      notes: [
+        ['Excludes', 'Archived customers'],
+        ['Columns', format.map((c) => c.header).join(' | ')],
+      ],
     });
     const buffer = Buffer.from(await wb.xlsx.writeBuffer());
     return { buffer, rows: rows.length };

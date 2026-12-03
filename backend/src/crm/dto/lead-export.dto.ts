@@ -121,7 +121,11 @@ export class SaveExportFormatDto {
   columns?: ExportFormatColumnDto[];
 }
 
-/** `leads` or `nps` — the two exports the client asked to be able to re-shape. */
+/**
+ * `leads`, `nps` or `customers` — the exports the client asked to be able to
+ * re-shape. Validated against `EXPORT_FORMAT_KINDS` rather than a list repeated
+ * here, so adding a kind beside its catalogue is the whole change.
+ */
 export class ExportFormatKindParamDto {
   @IsIn(EXPORT_FORMAT_KINDS as unknown as string[])
   kind!: string;

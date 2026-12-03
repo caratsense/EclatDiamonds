@@ -12,6 +12,7 @@ import {
   defaultExportFormat,
   exportFieldCatalogue,
   exportFieldWidth,
+  exportFormatPresets,
   readExportFormat,
   sanitiseExportFormat,
   withExportFormat,
@@ -175,6 +176,10 @@ export class LeadExportService {
     return {
       leads: this.describeFormat(org?.settings, 'leads'),
       nps: this.describeFormat(org?.settings, 'nps'),
+      // The Customers sheet joined them on 3 Dec. Served from here rather than
+      // from `/parties` because one screen edits all three and one request is
+      // what keeps the three tabs from disagreeing mid-edit.
+      customers: this.describeFormat(org?.settings, 'customers'),
     };
   }
 
@@ -194,6 +199,13 @@ export class LeadExportService {
       isDefault: columns === theDefault,
       fields: exportFieldCatalogue(kind),
       defaultColumns: theDefault,
+      /*
+       * Whole shapes offered in one click, empty for a kind that has none. The
+       * Customers sheet has one — the client's "Walkin Register Answers" tab,
+       * twenty-six columns in her order — because that shape is too wide to be
+       * the shipped default and too long to tick out by hand.
+       */
+      presets: exportFormatPresets(kind),
     };
   }
 

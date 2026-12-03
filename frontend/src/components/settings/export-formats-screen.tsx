@@ -6,6 +6,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  ClipboardList,
   FileSpreadsheet,
   Plus,
   RotateCcw,
@@ -42,12 +43,14 @@ import { apiErrorMessage } from "@/lib/utils";
  * Settings › Export formats.
  *
  * The client reconciles our Leads sheet against her own Master Leads workbook,
- * one tab per store, and her NPS sheet against her Google Form's output. Our
- * headings were ours, so every download needed re-ordering and re-titling before
- * it could sit beside hers (client, 21 Nov: each tenant should set their own
- * column format for the NPS sheet and the Leads sheet).
+ * one tab per store, her NPS sheet against her Google Form's output, and — since
+ * 3 Dec — our Customers sheet against the "Walkin Register Answers" tab of her
+ * Daily Walkin Reporting workbook. Our headings were ours, so every download
+ * needed re-ordering and re-titling before it could sit beside hers (client,
+ * 21 Nov: each tenant should set their own column format for the NPS sheet and
+ * the Leads sheet).
  *
- * Two things the screen is deliberate about.
+ * Three things the screen is deliberate about.
  *
  * **Only columns the export can fill are on offer.** The list comes from the
  * server, derived from the builder itself. A chooser that offered more would
@@ -57,6 +60,11 @@ import { apiErrorMessage } from "@/lib/utils";
  * **The heading is the tenant's to spell.** Her sheet says "Product Catergory"
  * and "Purchase Ocassion". Correcting her spelling would put the renaming work
  * straight back where it was, so the box accepts whatever she types.
+ *
+ * **A preset fills the editor, it does not save.** The Customers sheet offers
+ * her register's twenty-six columns in one click. Applying it loads them into
+ * the list below so they can be read, reordered and retitled first; Undo
+ * changes still backs out of it, and nothing is stored until Save.
  */
 export function ExportFormatsScreen() {
   const formats = useExportFormats();
@@ -89,6 +97,7 @@ export function ExportFormatsScreen() {
           <TabsList>
             <TabsTrigger value="leads">Leads sheet</TabsTrigger>
             <TabsTrigger value="nps">NPS sheet</TabsTrigger>
+            <TabsTrigger value="customers">Customers sheet</TabsTrigger>
           </TabsList>
           <TabsContent value="leads" className="mt-4">
             <FormatEditor
@@ -104,6 +113,13 @@ export function ExportFormatsScreen() {
               what="the NPS Responses tab. Updates and Follow-up answers keep their standard shape"
             />
           </TabsContent>
+          <TabsContent value="customers" className="mt-4">
+            <FormatEditor
+              kind="customers"
+              state={formats.data.customers}
+              what="the Customers workbook, downloaded from the Customers screen"
+            />
+          </TabsContent>
         </Tabs>
       ) : (
         <p className="text-sm text-destructive">
@@ -113,6 +129,20 @@ export function ExportFormatsScreen() {
     </div>
   );
 }
+
+/**
+ * What each sheet is called in the card title.
+ *
+ * A map rather than a ternary. It used to read `kind === "leads" ? "Leads" :
+ * "NPS"`, which meant the third tab would have been titled "NPS columns" — and
+ * a tenant reading that title would have reasonably concluded they were editing
+ * the wrong sheet, or worse, not noticed.
+ */
+const SHEET_LABELS: Record<ExportFormatKind, string> = {
+  leads: "Leads",
+  nps: "NPS",
+  customers: "Customers",
+};
 
 function FormatEditor({
   kind,
@@ -183,7 +213,7 @@ function FormatEditor({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-1">
             <CardTitle className="flex items-center gap-2 text-base">
-              {kind === "leads" ? "Leads" : "NPS"} columns
+              {SHEET_LABELS[kind]} columns
               <StatusPill tone={state.isDefault && !dirty ? "mute" : "good"}>
                 {state.isDefault && !dirty ? "Standard format" : "Yours"}
               </StatusPill>
@@ -215,6 +245,37 @@ function FormatEditor({
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {/* A whole shape in one click, for the sheets that have one. It fills
+            the editor rather than saving straight away, so somebody can see
+            the twenty-six columns and their headings before committing to
+            them — and Undo changes still gets them out of it. */}
+        {state.presets?.length ? (
+          <div className="space-y-2 rounded-lg border border-dashed bg-muted/20 px-3 py-2">
+            <p className="text-xs text-muted-foreground">Start from a known sheet:</p>
+            {/* One row per preset, each with ITS OWN note. The note used to be
+                one line under the row reading `presets[0].note` — right while
+                there was one preset and a mislabelled button the moment there
+                were two, which is the kind of wrong nobody reports because the
+                sentence still reads like an explanation of something. */}
+            {state.presets.map((preset) => (
+              <div key={preset.name} className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  title={preset.note}
+                  onClick={() => setDraft(preset.columns.map((c) => ({ ...c })))}
+                >
+                  <ClipboardList className="size-3.5" /> {preset.name}
+                </Button>
+                <p className="min-w-[12rem] flex-1 text-xs text-muted-foreground">{preset.note}</p>
+              </div>
+            ))}
+            <p className="text-xs text-muted-foreground">
+              Nothing is saved until you press Save.
+            </p>
+          </div>
+        ) : null}
+
         <ol className="space-y-2">
           {columns.map((column, index) => (
             <li

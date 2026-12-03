@@ -2,7 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 
 /**
  * Per-tenant column formats for the exports the client named (21 Nov): the
- * Leads sheet and the NPS sheet.
+ * Leads sheet, the NPS sheet, and — since 3 Dec — the Customers sheet.
  *
  * ## Why the tenant chooses at all
  *
@@ -26,14 +26,37 @@ import { BadRequestException } from '@nestjs/common';
 /** The key this lives under in `Organisation.settings`. */
 export const EXPORT_FORMATS_SETTINGS_KEY = 'exportFormats';
 
-/** The exports a tenant may re-shape. Deliberately the two the client asked for. */
-export const EXPORT_FORMAT_KINDS = ['leads', 'nps'] as const;
+/** The exports a tenant may re-shape. Each one the client asked for by name. */
+export const EXPORT_FORMAT_KINDS = ['leads', 'nps', 'customers'] as const;
 export type ExportFormatKind = (typeof EXPORT_FORMAT_KINDS)[number];
 
 /** One column: which field fills it, and what the tenant calls it. */
 export interface ExportColumnFormat {
   field: string;
   header: string;
+}
+
+/**
+ * A whole shape offered in one click, as an alternative to the shipped default.
+ *
+ * It exists because the Customers sheet has two honest answers to "what should
+ * be in it" and they are far apart: a phone list, and the twenty-six columns of
+ * the client's Daily Walkin Reporting workbook. Making the second one the
+ * default would re-shape what every other tenant downloads tomorrow; making it
+ * reachable only by ticking twenty-six boxes in order is the hand work this
+ * whole feature exists to remove.
+ *
+ * A preset is NOT a second stored format. Applying one writes it through the
+ * ordinary save path, so there is still exactly one format per kind per tenant
+ * and `isDefault` still means what it says. If named formats are ever genuinely
+ * wanted, the cheap version is a map under the same settings key — not this.
+ */
+export interface ExportFormatPreset {
+  /** What to call the button. */
+  name: string;
+  /** Which of their sheets this matches, so nobody applies it blind. */
+  note: string;
+  columns: readonly ExportColumnFormat[];
 }
 
 /** One column the export can produce, as offered in the chooser. */
@@ -298,14 +321,495 @@ export const DEFAULT_NPS_FORMAT: readonly ExportColumnFormat[] = [
   { field: 'matchNote', header: 'Match note' },
 ];
 
+// ================================================================= customers
+
+/**
+ * Every column the Customers sheet can fill.
+ *
+ * ## What was wrong with it
+ *
+ * The customer download carried seven columns — Name, Phone, Email, City,
+ * Birthday, Anniversary, Added — and on the live database Email and City are
+ * almost entirely empty, so in practice it was a phone list with two birthdays
+ * on it. The client's complaint (2 Dec) was not that it was wrong but that it
+ * was thin: she reconciles it against her Daily Walkin Reporting workbook,
+ * whose "Walkin Register Answers" tab asks twenty-seven questions about each
+ * person, and ours answered four of them.
+ *
+ * ## Where each column comes from, and why that matters
+ *
+ * A customer is not a visit, a thread or a bill — they are the person all three
+ * hang off, and a column that collapses several of those into one number would
+ * be the easiest thing here to get quietly wrong. So:
+ *
+ * - The register's answers (type, source, occasion, category, budget, the
+ *   scheme and referral columns, both NPS dates) are read off their MOST RECENT
+ *   walk-in, the same rule the leads sheet already uses. Blank when they have
+ *   never been in, because the register is the only place those are asked.
+ * - Google review taken is folded across EVERY visit, not just the latest: a
+ *   review given on their first visit has not stopped having happened. It keeps
+ *   the register's three states — blank is "nobody recorded an answer", which
+ *   is not NO.
+ * - The conversation columns are WhatsApp and the inbox. "Last contact" is the
+ *   later of that and their last logged call, and says so, because a column
+ *   named for contact in general that ignored the phone would overstate silence.
+ * - The sales columns count only uncancelled `sale` documents — not proformas,
+ *   not returns — so a value column adds up to money that came in.
+ * - "Purchased a product" is asked in two places and answered in two columns.
+ *   `visitOutcomePurchased` is the REGISTER's answer, read off the outcome of
+ *   their most recent walk-in; `purchased` is "Bill on record", read off linked
+ *   bills of any age. They disagree in both directions — a cash sale under an
+ *   unmatched name has no bill, and a bill from May is not a sale on last
+ *   week's visit — so neither is allowed to wear the other's heading.
+ * - Stage, source and campaign belong to a LEAD, and a customer can have
+ *   several. The rule is their most recent OPEN enquiry, else their most recent
+ *   enquiry of any kind, and each note says so.
+ *
+ * Nothing here is inferred. Where there is no record the cell is empty, which is
+ * the honest answer — never "N/A", and never a 0 that reads as a measurement
+ * somebody took.
+ */
+export const CUSTOMER_EXPORT_FIELDS: readonly ExportFieldSpec[] = [
+  // ── who they are ──────────────────────────────────────────────────────────
+  { field: 'name', label: 'Customer', note: 'The name on the customer record.', width: 26 },
+  { field: 'phone', label: 'Mobile number', note: 'Blank if nobody captured a number.', width: 16 },
+  {
+    field: 'email',
+    label: 'Email',
+    note: 'Blank for most customers — almost nobody gives one at the counter.',
+    width: 26,
+  },
+  { field: 'city', label: 'City', note: 'The city on the customer record.', width: 16 },
+  {
+    field: 'customerType',
+    label: 'Customer type',
+    note: 'New or repeat, as recorded on their most recent walk-in. Blank if they never came in.',
+    width: 14,
+  },
+  { field: 'birthday', label: 'Birthday', note: 'Blank unless somebody asked for it.', width: 12 },
+  {
+    field: 'anniversary',
+    label: 'Anniversary',
+    note: 'Blank unless somebody asked for it.',
+    width: 12,
+  },
+  {
+    field: 'createdAt',
+    label: 'Added',
+    note: 'The day they entered the directory — the date this download’s range filters on.',
+    width: 12,
+  },
+
+  // ── which branch, and whose customer ──────────────────────────────────────
+  {
+    field: 'store',
+    label: 'Branch',
+    note: 'The branch the customer belongs to. Blank for a customer head office has not yet handed to a shop.',
+    width: 20,
+  },
+  {
+    field: 'storeVisited',
+    label: 'Store visited',
+    note: 'The branch of their most recent walk-in. Blank if they never came in.',
+    width: 20,
+  },
+  {
+    field: 'salesperson',
+    label: 'Salesperson',
+    note: 'Who attended their most recent walk-in. Blank if they never came in.',
+    width: 20,
+  },
+
+  // ── the enquiry they came in on ───────────────────────────────────────────
+  {
+    field: 'leadStage',
+    label: 'Lead stage',
+    note: 'Where their most recent open enquiry sits on the board, or their most recent enquiry if none is open. Blank if they have no enquiry.',
+    width: 14,
+  },
+  {
+    field: 'leadSource',
+    label: 'Lead source',
+    note: 'Where that same enquiry came from — walk-in, website, Meta ads.',
+    width: 16,
+  },
+  {
+    field: 'campaign',
+    label: 'Campaign',
+    note: 'The ad campaign on that enquiry. Blank for a customer who did not come from an ad — never "Organic", which we cannot prove.',
+    width: 26,
+  },
+  {
+    field: 'tags',
+    label: 'Tags',
+    note: 'Every tag on the customer, comma separated.',
+    width: 28,
+  },
+
+  // ── the conversation ──────────────────────────────────────────────────────
+  {
+    field: 'lastContactAt',
+    label: 'Last contact',
+    note: 'The later of their last WhatsApp message and their last logged call. Blank if neither exists.',
+    width: 14,
+  },
+  {
+    field: 'lastMessageAt',
+    label: 'Last conversation (WhatsApp)',
+    note: 'The last message either way in their inbox threads. WhatsApp and the inbox only — a phone call is the next column but one.',
+    width: 18,
+  },
+  {
+    field: 'lastInboundAt',
+    label: 'Last message from them',
+    note: 'The last time THEY wrote, as opposed to us. Blank if they never have.',
+    width: 18,
+  },
+  {
+    field: 'lastCallAt',
+    label: 'Last call',
+    note: 'Their most recent call, including ones a salesperson dialled from their own handset and logged afterwards.',
+    width: 14,
+  },
+  {
+    field: 'messageCount',
+    label: 'Messages',
+    note: 'How many messages their threads hold, both directions. Blank when they have no thread at all.',
+    width: 10,
+  },
+  {
+    field: 'wroteAgain',
+    label: 'Wrote again',
+    note: 'Yes once they have sent a SECOND message — one is the arrival, a second is a person choosing to continue. Blank when they have no thread, so No always means we have one and they stopped.',
+    width: 12,
+  },
+
+  // ── follow-ups ────────────────────────────────────────────────────────────
+  {
+    field: 'nextFollowUp',
+    label: 'Next follow-up',
+    note: 'The earliest follow-up still outstanding on any of their enquiries.',
+    width: 14,
+  },
+  {
+    field: 'lastFollowUpDoneAt',
+    label: 'Last follow-up done',
+    note: 'When a follow-up was last marked done. Blank if none ever was.',
+    width: 16,
+  },
+  {
+    field: 'followUpNote',
+    label: 'Follow-up outcome',
+    note: 'What was written when that follow-up was marked done. Blank when it was closed without a note.',
+    width: 34,
+  },
+
+  // ── did they buy ──────────────────────────────────────────────────────────
+  {
+    field: 'purchased',
+    label: 'Bill on record',
+    /*
+     * Named for the BILL, not for the purchase.
+     *
+     * It was labelled "Purchased a product" — her register's own heading — and
+     * filled from linked `Sale` rows, which is a different fact arrived at a
+     * different way. Her register answers the question on the VISIT; this
+     * answers whether a bill ever reached us from Gati and was matched to this
+     * person by their party number. The two disagree in both directions, so
+     * they are two columns with two names: `visitOutcomePurchased` is her
+     * answer.
+     */
+    note: 'Yes when at least one bill is linked to them, whenever it was. Blank otherwise — that is "no sale on record", not proof they never bought, and not the register’s answer either (that is "Purchased a product (register)").',
+    width: 16,
+  },
+  {
+    field: 'salesCount',
+    label: 'Sales',
+    note: 'How many bills, excluding cancelled ones, proformas and returns. Blank when there are none.',
+    width: 9,
+  },
+  {
+    field: 'salesValue',
+    label: 'Value of purchase',
+    note: 'Those same bills added up, so a column of these sums to money that came in — every bill ever, not the one visit. The register captures no amount, so this can sit beside a register answer of NO. Blank when there are no bills.',
+    width: 16,
+  },
+  {
+    field: 'lastSaleAt',
+    label: 'Last sale',
+    note: 'The date of their most recent bill.',
+    width: 12,
+  },
+
+  // ── their most recent walk-in ─────────────────────────────────────────────
+  {
+    field: 'lastVisitAt',
+    label: 'Last walk-in',
+    note: 'The day of their most recent visit. Blank if they never came in.',
+    width: 12,
+  },
+  {
+    field: 'visitPurpose',
+    label: 'Purpose of visit',
+    note: 'The purpose recorded on that visit — the branch’s own wording where it has one.',
+    width: 16,
+  },
+  {
+    field: 'visitSource',
+    label: 'How they heard of us',
+    note: 'The register’s own answer on that visit. Blank when the floor app opened the visit instead of the register form.',
+    width: 24,
+  },
+  {
+    field: 'occasion',
+    label: 'Purchase occasion',
+    note: 'The occasion recorded on that visit.',
+    width: 18,
+  },
+  {
+    field: 'productCategory',
+    label: 'Product category',
+    note: 'The category recorded on that visit.',
+    width: 18,
+  },
+  {
+    field: 'budgetRange',
+    label: 'Budget range',
+    note: 'The budget recorded on that visit.',
+    width: 14,
+  },
+  {
+    field: 'visitOutcomePurchased',
+    label: 'Purchased a product (register)',
+    /*
+     * Her heading, filled from her own answer.
+     *
+     * This column exists because the register preset used to point "Purchased a
+     * product" at the linked bills instead. A bill from May then wrote YES
+     * beside a "Reason for Non-Purchase" read off last week's visit: two
+     * contradictory facts on one row, both under her headings. `CheckIn.outcome`
+     * records what was decided when the customer left, which is the fact her
+     * column is asking about.
+     */
+    note: 'YES when their most recent walk-in was closed as a direct sale or a custom order, NO when it was closed as a quote, a follow-up or left — the register’s own answer on that visit. Blank when no outcome was recorded, or when they never came in.',
+    width: 16,
+  },
+  {
+    field: 'nonPurchaseReason',
+    label: 'Reason for non-purchase',
+    note: 'Why they left without buying, as recorded on that visit.',
+    width: 28,
+  },
+  {
+    field: 'recommendedAction',
+    label: 'Recommended action (HQ)',
+    note: 'What the salesperson asked head office for on that visit — not a follow-up the branch will do itself.',
+    width: 30,
+  },
+
+  // ── feedback ──────────────────────────────────────────────────────────────
+  {
+    field: 'npsMessageSentAt',
+    label: 'NPS message sent',
+    note: 'As recorded on their most recent walk-in. Blank when nothing was sent against that visit.',
+    width: 18,
+  },
+  {
+    field: 'npsResponseReceivedAt',
+    label: 'NPS response received',
+    note: 'As recorded on their most recent walk-in. Not the same as a WhatsApp reply, which is not an answer to the ten questions.',
+    width: 20,
+  },
+  {
+    field: 'npsScore',
+    label: 'NPS score',
+    note: 'The 0-10 score read out of their most recent form answer. Blank when it did not read as a number — a zero here is a detractor.',
+    width: 9,
+  },
+  {
+    field: 'googleReviewTaken',
+    label: 'Google review taken',
+    note: 'YES if any visit recorded one, NO only if every visit answered no, blank when no visit recorded an answer. A staff answer at the counter — nothing here checks Google.',
+    width: 18,
+  },
+
+  // ── scheme and referral ───────────────────────────────────────────────────
+  {
+    field: 'savingScheme',
+    label: 'Saving scheme (register)',
+    note: 'What the salesperson ticked on their most recent walk-in — the register’s answer, not the enrolment itself.',
+    width: 20,
+  },
+  {
+    field: 'savingSchemeReason',
+    label: 'Reason not enrolled',
+    note: 'The register’s answer on that same visit.',
+    width: 24,
+  },
+  {
+    field: 'schemeStatus',
+    label: 'Scheme membership',
+    note: 'Their most recent REAL scheme membership and its state — active, matured, defaulted or closed. This and the register’s answer can disagree; that is worth seeing, not hiding.',
+    width: 18,
+  },
+  {
+    field: 'referralName',
+    label: 'Referral name',
+    note: 'Who they named on their most recent walk-in.',
+    width: 20,
+  },
+  {
+    field: 'referralPhone',
+    label: 'Referral number',
+    note: 'The number they gave for that referral.',
+    width: 16,
+  },
+
+  // ── the follow-up form's own answers ──────────────────────────────────────
+  {
+    field: 'followup1',
+    label: 'Followup',
+    note: 'Their most recent answer to the follow-up form, in their words.',
+    width: 34,
+  },
+  {
+    field: 'followup2',
+    label: 'Followup 2',
+    note: 'The answer before that. Blank when they have only answered once.',
+    width: 34,
+  },
+];
+
+/**
+ * What a customer download carries unless the tenant says otherwise.
+ *
+ * The first seven are the seven columns this export has always had, in the same
+ * order and under the same headings. That is deliberate: whatever else changes,
+ * a tenant who opens tomorrow's file must find columns A to G where they were,
+ * because somebody somewhere has a formula pointing at them.
+ *
+ * The five after them are the thinness complaint answered at the narrowest
+ * width that answers it — which branch, when we last spoke, whether they
+ * bought, for how much, and what we owe them next. Everything richer is one
+ * click away in `CUSTOMER_REGISTER_FORMAT` below, because a default twenty-six
+ * columns wide would re-shape every other tenant's download with nobody having
+ * asked for it.
+ */
+export const DEFAULT_CUSTOMER_FORMAT: readonly ExportColumnFormat[] = [
+  { field: 'name', header: 'Name' },
+  { field: 'phone', header: 'Phone' },
+  { field: 'email', header: 'Email' },
+  { field: 'city', header: 'City' },
+  { field: 'birthday', header: 'Birthday' },
+  { field: 'anniversary', header: 'Anniversary' },
+  { field: 'createdAt', header: 'Added' },
+  { field: 'store', header: 'Branch' },
+  { field: 'lastContactAt', header: 'Last contact' },
+  // "Bill on record", not "Purchased a product": the heading says what the
+  // column can prove. A cash sale under a name Gati never matched has no bill
+  // against the customer, and this sheet does not carry the register's own
+  // answer to put beside it — `CUSTOMER_REGISTER_FORMAT` does.
+  { field: 'purchased', header: 'Bill on record' },
+  { field: 'salesValue', header: 'Value of purchase' },
+  { field: 'nextFollowUp', header: 'Next follow-up' },
+];
+
+/**
+ * The client's "Walkin Register Answers" tab, column for column.
+ *
+ * Her spellings and her capitals, exactly as her workbook has them:
+ * "REFFERAL NUMBER" is hers, so is the double space in "Sales Person
+ * Recommended Action  (needed from HQ)", and so are the shouted referral and
+ * review headings. None of them are typos to tidy — a heading that does not
+ * match hers is a heading somebody renames by hand on every download.
+ *
+ * Her tab has twenty-seven headings and twenty-six of them are below. The one
+ * deliberately absent is "Timestamp", because her tab is one row per VISIT and
+ * this sheet is one row per PERSON: a timestamp is when a visit was written up,
+ * which a customer does not have one of. Her "Date" IS here, as column A — the
+ * visit's date, which for a person is their most recent walk-in.
+ *
+ * "Purchased a product" points at the REGISTER's own answer
+ * (`visitOutcomePurchased`), not at linked bills. It used to point at the bills,
+ * which put a YES from a May bill beside a "Reason for Non-Purchase" read off
+ * last week's visit. "Bill on record" is still offered in the chooser, under its
+ * own name.
+ */
+export const CUSTOMER_REGISTER_FORMAT: readonly ExportColumnFormat[] = [
+  { field: 'lastVisitAt', header: 'Date' },
+  { field: 'storeVisited', header: 'Store Location' },
+  { field: 'name', header: 'Customer Name' },
+  { field: 'phone', header: 'Mobile Number' },
+  { field: 'customerType', header: 'Type of Customer' },
+  { field: 'birthday', header: 'Birthday' },
+  { field: 'anniversary', header: 'Anniversary' },
+  { field: 'salesperson', header: 'Sales Person Name' },
+  { field: 'visitSource', header: 'Source (How did they come to know about us?)' },
+  { field: 'visitPurpose', header: 'Purpose of Visit' },
+  { field: 'occasion', header: 'Purchase Occasion' },
+  { field: 'productCategory', header: 'Product Category' },
+  { field: 'budgetRange', header: 'Budget Range' },
+  { field: 'visitOutcomePurchased', header: 'Purchased a product' },
+  { field: 'nonPurchaseReason', header: 'Reason for Non-Purchase' },
+  { field: 'recommendedAction', header: 'Sales Person Recommended Action  (needed from HQ)' },
+  { field: 'savingScheme', header: 'Saving Scheme Enrolled' },
+  { field: 'savingSchemeReason', header: 'Reason if not Enrolled' },
+  { field: 'googleReviewTaken', header: 'GOOGLE REVIEW TAKEN' },
+  { field: 'referralName', header: 'REFERRAL NAME' },
+  { field: 'referralPhone', header: 'REFFERAL NUMBER' },
+  { field: 'salesValue', header: 'Value of purchase' },
+  { field: 'npsMessageSentAt', header: 'NPS Message Sent' },
+  { field: 'npsResponseReceivedAt', header: 'NPS Response Received' },
+  { field: 'followup1', header: 'Followup' },
+  { field: 'followup2', header: 'Followup 2' },
+];
+
 // ================================================================== plumbing
 
+/*
+ * A record, not a ternary.
+ *
+ * These three read `kind === 'leads' ? LEAD : NPS` until the Customers sheet
+ * arrived, at which point a third kind would silently have been handed the NPS
+ * catalogue — and the symptom would have been `sanitiseExportFormat` refusing
+ * every real customer column while cheerfully accepting `concerns`. Keyed
+ * lookups cannot have that failure: a kind with no entry does not compile.
+ */
+const FIELD_CATALOGUES: Record<ExportFormatKind, readonly ExportFieldSpec[]> = {
+  leads: LEAD_EXPORT_FIELDS,
+  nps: NPS_EXPORT_FIELDS,
+  customers: CUSTOMER_EXPORT_FIELDS,
+};
+
+const DEFAULT_FORMATS: Record<ExportFormatKind, readonly ExportColumnFormat[]> = {
+  leads: DEFAULT_LEAD_FORMAT,
+  nps: DEFAULT_NPS_FORMAT,
+  customers: DEFAULT_CUSTOMER_FORMAT,
+};
+
+const FORMAT_PRESETS: Record<ExportFormatKind, readonly ExportFormatPreset[]> = {
+  leads: [],
+  nps: [],
+  customers: [
+    {
+      name: 'Walkin Register Answers',
+      note: '26 of the 27 columns of that tab in the Daily Walkin Reporting workbook, in its order and under its own headings. Only Timestamp is left out: that tab is one row per visit, this sheet is one row per person.',
+      columns: CUSTOMER_REGISTER_FORMAT,
+    },
+  ],
+};
+
 export function exportFieldCatalogue(kind: ExportFormatKind): readonly ExportFieldSpec[] {
-  return kind === 'leads' ? LEAD_EXPORT_FIELDS : NPS_EXPORT_FIELDS;
+  return FIELD_CATALOGUES[kind];
 }
 
 export function defaultExportFormat(kind: ExportFormatKind): readonly ExportColumnFormat[] {
-  return kind === 'leads' ? DEFAULT_LEAD_FORMAT : DEFAULT_NPS_FORMAT;
+  return DEFAULT_FORMATS[kind];
+}
+
+/** Whole shapes offered in one click. Empty for a kind that has only a default. */
+export function exportFormatPresets(kind: ExportFormatKind): readonly ExportFormatPreset[] {
+  return FORMAT_PRESETS[kind];
 }
 
 export function exportFieldWidth(kind: ExportFormatKind, field: string): number {

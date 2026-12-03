@@ -118,8 +118,8 @@ export function rangeParams(range: ExportRange): Record<string, string> {
 
 // ============================================================= the formats
 
-/** The two exports a tenant may re-shape. */
-export type ExportFormatKind = "leads" | "nps";
+/** The exports a tenant may re-shape. */
+export type ExportFormatKind = "leads" | "nps" | "customers";
 
 export interface ExportColumnFormat {
   field: string;
@@ -133,6 +133,23 @@ export interface ExportFieldSpec {
   note: string;
 }
 
+/**
+ * A whole shape offered in one click.
+ *
+ * The Customers sheet has one: the twenty-six columns of the client's "Walkin
+ * Register Answers" tab, which is too wide to ship as the default and too long
+ * to tick out by hand in order. Applying it saves through the ordinary path, so
+ * there is still one format per kind per tenant.
+ *
+ * Optional on the type because a server that predates presets sends none, and a
+ * screen that crashed on its absence would take the whole settings page with it.
+ */
+export interface ExportFormatPreset {
+  name: string;
+  note: string;
+  columns: ExportColumnFormat[];
+}
+
 export interface ExportFormatState {
   kind: ExportFormatKind;
   columns: ExportColumnFormat[];
@@ -141,11 +158,13 @@ export interface ExportFormatState {
   /** The catalogue, served by the server so it cannot offer an unfillable column. */
   fields: ExportFieldSpec[];
   defaultColumns: ExportColumnFormat[];
+  presets?: ExportFormatPreset[];
 }
 
 export interface ExportFormats {
   leads: ExportFormatState;
   nps: ExportFormatState;
+  customers: ExportFormatState;
 }
 
 export const exportFormatsKey = ["export-formats"] as const;

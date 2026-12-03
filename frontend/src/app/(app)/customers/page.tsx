@@ -254,6 +254,7 @@ export default function CustomersPage() {
           path="/parties/export.xlsx"
           fallbackName="customers.xlsx"
           rangedOn="the day the customer was added"
+          formatNote="This sheet uses your own column format — Settings › Export formats."
         />
       </div>
 
