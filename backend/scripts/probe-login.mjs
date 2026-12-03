@@ -34,7 +34,11 @@ page.on("requestfailed", (r) => failures.push(`${r.url()}  -> ${r.failure()?.err
 page.on("response", async (r) => {
   if (/auth|login|_api/i.test(r.url()) && r.status() >= 400) {
     let body = "";
-    try { body = (await r.text()).slice(0, 200); } catch {}
+    // A body that cannot be read is not worth reporting: the status line and
+    // URL below are the diagnosis, and the body is only ever extra colour.
+    // Playwright throws here routinely for a response whose body was already
+    // consumed or whose request was torn down, which is noise, not a fault.
+    try { body = (await r.text()).slice(0, 200); } catch { /* body stays "" */ }
     failures.push(`${r.status()} ${r.url()}  ${body}`);
   }
 });

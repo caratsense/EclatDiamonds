@@ -87,8 +87,17 @@ describe('CTWA referral extraction', () => {
      * assertion is here so that if anything ever starts handing us the id as a
      * number, this file says why the routing went quiet.
      */
+    /*
+     * `no-loss-of-precision` is disabled for exactly these two lines, and the
+     * disable is the point rather than a concession: the literal losing
+     * precision IS what is being asserted. Quoting it or shortening it to a
+     * safe integer would delete the test while leaving it green, which is the
+     * failure mode this block exists to warn about.
+     */
+    /* eslint-disable no-loss-of-precision */
     expect(Number.isSafeInteger(120254176320150226)).toBe(false);
     expect(String(120254176320150226)).not.toBe('120254176320150226');
+    /* eslint-enable no-loss-of-precision */
   });
 });
 

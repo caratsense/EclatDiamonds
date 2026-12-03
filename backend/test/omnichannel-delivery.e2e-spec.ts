@@ -163,6 +163,12 @@ describe('omnichannel durable worker', () => {
       {} as any,
       // Storage is only read for a queued document, which this harness never queues.
       {} as any,
+      // Campaigns, told what became of each message. Unlike the stubs above
+      // this one IS called — every delivery reports its outcome — so it gets a
+      // real jest.fn rather than `{}`. An empty object would throw inside
+      // `reportCampaignOutcome`, which swallows the error by design, and the
+      // suite would go green while quietly logging a warning on every send.
+      { applyMessageOutcome: jest.fn(async () => {}) } as any,
     );
     service.onModuleInit();
     return { handler: () => handler!, updates, prisma, whatsapp, activity };

@@ -600,6 +600,10 @@ describe('quote PDF delivery (worker + provider shape)', () => {
       {} as never,
       {} as never,
       storage as never,
+      // Campaigns. Called on every delivery to report the outcome, so it needs
+      // a real stub: `{}` would throw inside `reportCampaignOutcome`, which
+      // catches by design, leaving the suite green over a logged warning.
+      { applyMessageOutcome: jest.fn(async () => {}) } as never,
     );
     service.onModuleInit();
     const run = () =>
