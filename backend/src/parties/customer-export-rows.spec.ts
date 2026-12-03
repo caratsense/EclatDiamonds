@@ -6,6 +6,7 @@ import {
 import {
   type CustomerRecord,
   type CustomerSignals,
+  callDateStatedCell,
   customerRow,
   googleReviewCell,
   unfillableCustomerColumns,
@@ -543,6 +544,12 @@ describe('the catalogue and the builder agree', () => {
         wroteAgain: true,
       },
       lastCallAt: new Date('2026-11-26T09:00:00.000Z'),
+      lastCallStated: true,
+      lastCallOutcome: 'no_answer',
+      // Three attempts of which two connected, so "Calls connected" is a real
+      // 2 rather than the 0 that would make this assertion pass for the wrong
+      // reason.
+      callAttempts: { attempts: 3, connected: 2, outcomeStated: 3 },
       googleReview: true,
       nextFollowUpOn: new Date('2026-12-08T00:00:00.000Z'),
       followUpDone: { at: new Date('2026-11-28T09:15:00.000Z'), note: 'Called' },
@@ -586,5 +593,119 @@ describe('the catalogue and the builder agree', () => {
       // the builder forgot rather than an honest absence.
       expect(row[column.field]).not.toBe('');
     }
+  });
+});
+
+/**
+ * THE CALLING COLUMNS, WHICH IS WHERE LEAD QUALITY IS JUDGED.
+ *
+ * The sheet is what head office reads to decide which leads to keep working,
+ * and three of the five columns here are dangerous in the ordinary way this
+ * file exists to catch: a 0 that reads as a count nobody took, and a date that
+ * reads as the day of a call when it is the day somebody typed it up.
+ */
+describe('the calling columns', () => {
+  it('writes nothing at all for a customer nobody has rung', () => {
+    const row = customerRow(customer(), {});
+    expect(row.lastCallAt).toBe('');
+    expect(row.lastCallOutcome).toBe('');
+    // A 0 says we counted their calls and found none, which this cell can never
+    // prove: a call made from a handset and never written up leaves no row.
+    expect(row.callAttempts).toBe('');
+    expect(row.callsConnected).toBe('');
+    // Blank, NOT "NO". A NO is a claim about a call that exists.
+    expect(row.lastCallDateStated).toBe('');
+  });
+
+  it('says out loud when the call date is only the day it was written up', () => {
+    /*
+     * THE DISTINCTION THE WHOLE FEATURE RESTS ON, in the one place it would
+     * never be caught: a workbook on somebody else's desk. "Last call" can be
+     * `CallLog.startedAt` of a manual row — hardcoded to the moment of the
+     * write-up — or a call note whose `occurredAt` nobody filled in.
+     */
+    const at = new Date('2026-11-18T09:00:00.000Z');
+    expect(customerRow(customer(), { lastCallAt: at, lastCallStated: true }).lastCallDateStated)
+      .toBe('YES');
+    expect(customerRow(customer(), { lastCallAt: at, lastCallStated: false }).lastCallDateStated)
+      .toBe('NO');
+    // A source that does not say which it is reads as NO, never as blank: the
+    // honest answer is "we cannot tell you this was the day of the call", and a
+    // blank beside a date reads as "no call".
+    expect(customerRow(customer(), { lastCallAt: at }).lastCallDateStated).toBe('NO');
+  });
+
+  it('writes the outcome in words, not the stored key', () => {
+    // "no_answer" under a heading her eye reconciles is a column she has to go
+    // and rewrite.
+    expect(customerRow(customer(), { lastCallOutcome: 'no_answer' }).lastCallOutcome).toBe(
+      'No answer',
+    );
+  });
+
+  it("keeps the tenant's own outcome in their own words", () => {
+    expect(
+      customerRow(customer(), { lastCallOutcome: 'Came in to collect the band' }).lastCallOutcome,
+    ).toBe('Came in to collect the band');
+  });
+
+  it('leaves the outcome blank when nobody recorded one', () => {
+    // Never "Unknown": nobody recording an outcome is not an outcome.
+    const row = customerRow(customer(), {
+      lastCallAt: new Date('2026-11-18T09:00:00.000Z'),
+      lastCallOutcome: null,
+    });
+    expect(row.lastCallOutcome).toBe('');
+    expect(row.lastCallAt).toBe('2026-11-18');
+  });
+
+  /*
+   * THE CLIENT'S OWN QUESTION, IN TWO CELLS.
+   *
+   * "3" on its own is both "three attempts, never connected" and "spoke three
+   * times" — the two opposite leads head office is trying to tell apart. The
+   * second column is what makes the first one mean anything.
+   */
+  it('reports three attempts that never connected as 3 and 0', () => {
+    const row = customerRow(customer(), {
+      callAttempts: { attempts: 3, connected: 0, outcomeStated: 3 },
+    });
+    expect(row.callAttempts).toBe(3);
+    // The one deliberate zero in this sheet: the calls happened and none of
+    // them connected. A blank here would hide exactly the lead being looked for.
+    expect(row.callsConnected).toBe(0);
+  });
+
+  it('reports two conversations in four attempts as 4 and 2', () => {
+    const row = customerRow(customer(), {
+      callAttempts: { attempts: 4, connected: 2, outcomeStated: 4 },
+    });
+    expect(row.callAttempts).toBe(4);
+    expect(row.callsConnected).toBe(2);
+  });
+
+  it('refuses to write 0 connected when no attempt recorded an outcome', () => {
+    /*
+     * Three calls logged by somebody who never touched the outcome box. "0
+     * connected" there is a measurement made out of an empty column, and it is
+     * the number that writes a lead off. The attempt count is still real.
+     */
+    const row = customerRow(customer(), {
+      callAttempts: { attempts: 3, connected: 0, outcomeStated: 0 },
+    });
+    expect(row.callAttempts).toBe(3);
+    expect(row.callsConnected).toBe('');
+  });
+});
+
+describe('whether the last call date was stated', () => {
+  // Three states, like the Google review cell, and for the same reason: a blank
+  // read as a NO would understate every branch.
+  it('is YES, NO or nothing', () => {
+    const at = new Date('2026-11-18T09:00:00.000Z');
+    expect(callDateStatedCell(at, true)).toBe('YES');
+    expect(callDateStatedCell(at, false)).toBe('NO');
+    expect(callDateStatedCell(null, true)).toBe('');
+    expect(callDateStatedCell(undefined, undefined)).toBe('');
   });
 });

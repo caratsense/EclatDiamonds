@@ -32,7 +32,10 @@ interface Fixture {
   visits?: GroupRow[];
   checkInGroups?: GroupRow[];
   sales?: GroupRow[];
+  /** `CallLog` rows, as the calls group now reads them: one per call, not an aggregate. */
   calls?: GroupRow[];
+  /** `LeadNote` rows of kind 'call' — the manually logged calls. */
+  callNotes?: GroupRow[];
 }
 
 /**
@@ -59,7 +62,14 @@ function reader(fixture: Fixture = {}, delay = 0) {
     sale: { groupBy: () => answer('sale', fixture.sales ?? []) },
     conversation: { findMany: () => answer('conversation', fixture.conversations ?? []) },
     message: { groupBy: () => answer('message', fixture.messages ?? []) },
-    callLog: { groupBy: () => answer('callLog', fixture.calls ?? []) },
+    /*
+     * `findMany`, not `groupBy`. The calls group stopped being one `_max`
+     * aggregate when it had to answer the OUTCOME of the last call as well as
+     * its date, and read the manually logged calls at all — see the group's own
+     * comment in customer-export.ts.
+     */
+    callLog: { findMany: () => answer('callLog', fixture.calls ?? []) },
+    leadNote: { findMany: () => answer('leadNote', fixture.callNotes ?? []) },
     checkIn: { groupBy: () => answer('checkIn', fixture.checkInGroups ?? []) },
     leadFollowUp: { findMany: () => answer('leadFollowUp', []) },
     lead: { findMany: () => answer('lead', []) },
@@ -276,7 +286,17 @@ describe('what one export costs', () => {
     // "Last contact" is the later of the inbox and the phone, so it costs both
     // of those; nothing here asks for a visit, a tag or an NPS answer.
     expect(new Set(events.filter((e) => e.startsWith('start:')))).toEqual(
-      new Set(['start:conversation', 'start:callLog', 'start:sale', 'start:leadFollowUp']),
+      // `leadNote` rides with `callLog` in the one calls group: a call logged on
+      // the customer screen is a `LeadNote`, so a "last call" read off the
+      // telephony table alone missed exactly the calls the column's own note
+      // promises to cover.
+      new Set([
+        'start:conversation',
+        'start:callLog',
+        'start:leadNote',
+        'start:sale',
+        'start:leadFollowUp',
+      ]),
     );
     // The message counts are a separate statement over the biggest table in the
     // database, and this format shows no message count.
@@ -301,10 +321,18 @@ describe('what one export costs', () => {
 
     const starts = events.filter((e) => e.startsWith('start:'));
     const firstDone = events.findIndex((e) => e.startsWith('done:'));
-    // Eleven party-chunked groups; the message counts follow the conversation
-    // ids and are the one pair that must stay in order.
-    expect(starts).toHaveLength(11);
-    expect(firstDone).toBe(11);
+    /*
+     * Eleven party-chunked GROUPS, and twelve statements: the calls group sends
+     * two at once, one per call record, because a call logged by hand is a
+     * `LeadNote` and a call through a provider is a `CallLog`. They are one
+     * group because they fold into one slot and neither depends on the other.
+     *
+     * The message counts follow the conversation ids and are the one pair that
+     * must stay in order, which is why they are sequential inside their group
+     * and these two are not.
+     */
+    expect(starts).toHaveLength(12);
+    expect(firstDone).toBe(12);
   });
 
   it('still runs the message counts AFTER the conversations they belong to', async () => {
