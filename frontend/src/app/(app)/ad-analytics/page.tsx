@@ -36,11 +36,15 @@ import { apiErrorMessage, cn } from "@/lib/utils";
 import { useSession } from "@/store/use-session";
 
 import {
+  advertAdSetNote,
   advertLabel,
   advertShare,
   campaignLabel,
   chartRows,
+  creativePreview,
+  expiryDate,
   platformLabel,
+  type CreativePreview,
 } from "./ad-enquiry-labels";
 import { useAdvertDetail, type AdvertCreative, type AdvertDetail } from "./use-advert-detail";
 
@@ -70,8 +74,12 @@ import { useAdvertDetail, type AdvertCreative, type AdvertDetail } from "./use-a
  * runs two or three videos per campaign and the campaign row cannot tell them
  * apart. The per-advert counts arrive with the ranking, so expanding a campaign
  * costs nothing; opening one advert fetches the creative WhatsApp showed the
- * customer — headline, body, Meta's picture of it — read back off their own
- * first message, with no Graph call and no ad account involved. Both halves are
+ * customer — headline, body, Meta's picture of it, and THE VIDEO ITSELF where
+ * Meta sent one — read back off their own first message, with no Graph call and
+ * no ad account involved. The rows are told apart by Meta's name for the
+ * ADVERT, which now rides along on the Graph request the screen already made;
+ * the ad set's name sits under it, because that is where the showroom is
+ * encoded and three creatives of one ad set all carry it. Both halves are
  * collapsed by default: a quarter of campaigns at three creatives each was a
  * wall of rows, and the ranking is the answer while the adverts are the
  * follow-up question.
@@ -173,7 +181,8 @@ export default function AdEnquiriesPage() {
                   Response time
                 </Link>
                 . Open a campaign to see each of its adverts and what share of the campaign it
-                brought, and open an advert to see the creative WhatsApp showed the customer. No
+                brought, and open an advert to see the creative WhatsApp showed the customer —
+                including the video, where Meta sent one with the enquiry. No
                 spend, cost-per-enquiry or return figure appears here: those come from measured
                 Meta spend for a named ad account and date range, and are read on the campaign
                 performance view.
@@ -283,7 +292,8 @@ export default function AdEnquiriesPage() {
                   One campaign usually runs several adverts, and a WhatsApp referral only ever
                   carries the advert&rsquo;s id — so the adverts are listed beneath the campaign
                   they belong to. Open a campaign to see its adverts ranked, each with its share
-                  of the campaign; open an advert to see which creative it was.
+                  of the campaign; open an advert to see which creative it was, and to play the
+                  video the customer tapped when Meta sent one.
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -469,6 +479,12 @@ function AdvertRows({
   period: Period;
 }) {
   const share = advertShare(advert.enquiries, campaignEnquiries);
+  // The ad SET, under the advert's own name, when the two differ. The name
+  // above is now Meta's name for the ADVERT — before that it was the ad set's,
+  // which every creative in the set shares, so a campaign running three videos
+  // rendered three rows all reading "Lead Campaign Kala Ghoda". The ad set is
+  // still worth a line: it is where the showroom is encoded.
+  const adSetNote = advertAdSetNote(advert);
   return (
     <>
       <TableRow className={open ? "bg-muted/20" : undefined}>
@@ -488,6 +504,13 @@ function AdvertRows({
             />
             <span className="min-w-0">
               <span className="block text-sm">{advertLabel(advert)}</span>
+              {/* Null rather than an empty line when the ad set is already the
+                  name above, or when Meta named no ad set at all. */}
+              {adSetNote ? (
+                <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                  {adSetNote}
+                </span>
+              ) : null}
               {/* The advert id, because an unnamed advert has nothing else — and
                   because it is what somebody pastes into a routing rule. */}
               <span className="mt-0.5 block break-all font-mono text-[11px] text-muted-foreground">
@@ -635,7 +658,11 @@ function AdvertDetailPanel({
   return (
     <div className="flex flex-col gap-4 py-1 sm:flex-row sm:items-start">
       <CreativeCard
-        key={detail.creative?.thumbnailUrl ?? "no-picture"}
+        /* Keyed on the media, so the "would not load" flags belong to the
+           creative that failed: without it, opening a second advert inherits
+           the first one's broken player and hides a video that works. The
+           video first, because it is the thing that changes. */
+        key={detail.creative?.videoUrl ?? detail.creative?.thumbnailUrl ?? "no-picture"}
         creative={detail.creative}
         threadsRead={detail.creativeThreadsRead}
       />
@@ -694,24 +721,55 @@ function PlatformSplit({ detail }: { detail: AdvertDetail }) {
 }
 
 /**
- * The advert as the customer saw it.
+ * The advert as the customer saw it — and, when Meta sent one, PLAYABLE.
  *
- * Read off the referral WhatsApp attached to their own first message — so there
+ * Read off the referral WhatsApp attached to their own first message, so there
  * is no Graph call, no ad account and no token behind this card, and it keeps
  * working on the day the Meta connection breaks.
  *
- * Meta's own ad name is NOT here. It would be one extra word in the `fields` of
- * the Graph call the screen already makes, under the `ads_read` scope the
- * campaign names above already prove is on the token — but it has to be added
- * in `integrations/meta-ad-metadata.service.ts`, and until it is, the headline
- * below is the honest way to tell two creatives of one ad set apart. Nothing
- * here renders an empty "ad name" field waiting for it.
+ * ## Why the video comes from the referral and from nowhere else
+ *
+ * "Which video brought the messages" is the question this screen was asked for
+ * (client, 28 Nov), and a poster frame only half answers it. Four other routes
+ * to the video were measured against the live ad account on 3 Dec 2026 and all
+ * four are dead ends:
+ *
+ *   - Meta's Graph video node: of 2,417 creatives in the account carrying a
+ *     video, ZERO are readable. Every ad is built from an existing Instagram or
+ *     Facebook post, so every creative's video is PAGE-owned, and a Page-owned
+ *     video answers `(#10) Application does not have permission for this
+ *     action` on every field. 70% of the account's Click-to-WhatsApp adverts
+ *     are videos, so this is the common case, not the edge.
+ *   - the official ad-preview iframe: the URL mints fine under `ads_read` and
+ *     then refuses anybody who is not logged into Facebook with access to the
+ *     ad account, which a store manager in Udaipur never will be. No
+ *     permission fixes that.
+ *   - Instagram's own embed and `fb.me`: both `X-Frame-Options: DENY`, so
+ *     click-out only.
+ *   - oEmbed: behind Meta App Review.
+ *
+ * Meta's webhook, meanwhile, puts `media_type` and `video_url` on the referral
+ * itself — "Only included if ad is a video ad" — and we have been storing the
+ * whole referral object verbatim since the webhook was first wired up. So the
+ * player below is fed from our own rows.
+ *
+ * ## It must never show a dead play button
+ *
+ * Both of Meta's CDN links are signed and expire about four days after the
+ * enquiry arrives, and nothing can refresh them: the referral is sent once,
+ * with the customer's first message. So a thirty-day window holds threads whose
+ * video is already gone — and a play control that does nothing reads as a
+ * broken product on a screen whose whole job is to be believed about counts.
+ * `creativePreview` therefore decides from the data what can be shown BEFORE
+ * anything renders, the element's own `error` event is the backstop, and every
+ * failure says which failure it is: an expired link, a video Meta did not send
+ * and an advert that never had one are three different sentences.
  *
  * Video watch-through — thruplays, p25 to p100, average watch time — is not
- * here either, and is a bigger ask: it needs ad-level insights for a named ad
- * account over an account-local CALENDAR window, while this screen's window
- * rolls. It would be a different population on a different clock, so it belongs
- * in a labelled group of Meta's own numbers and never divided into these.
+ * here, and is a bigger ask: it needs ad-level insights for a named ad account
+ * over an account-local CALENDAR window, while this screen's window rolls. It
+ * would be a different population on a different clock, so it belongs in a
+ * labelled group of Meta's own numbers and never divided into these.
  */
 function CreativeCard({
   creative,
@@ -721,6 +779,10 @@ function CreativeCard({
   threadsRead: number;
 }) {
   const [pictureBroken, setPictureBroken] = useState(false);
+  // The player's own failure, kept apart from the picture's: the two URLs are
+  // signed separately and expire separately, and a poster frame that still
+  // loads is the right thing to fall back TO when the video does not.
+  const [videoBroken, setVideoBroken] = useState(false);
 
   if (!creative) {
     return (
@@ -732,31 +794,74 @@ function CreativeCard({
     );
   }
 
-  const showPicture = !!creative.thumbnailUrl && !pictureBroken;
+  const preview = creativePreview(creative);
+  const alt = creative.headline ?? "The advert's creative";
+  // Narrowed to the one state that has a URL, rather than re-tested in the
+  // JSX: the player and its poster must come from the same decision.
+  const playing = preview.kind === "video" && !videoBroken ? preview : null;
+  // Every other state still wants the poster frame when there is a live one —
+  // a still of the creative answers "which advert is this" far better than a
+  // grey box with an explanation in it. `picture-expired` and `no-picture`
+  // carry none, which is why this is a property test and not a field read.
+  const poster = "posterUrl" in preview ? preview.posterUrl : null;
+  const showPoster = !playing && !!poster && !pictureBroken;
 
   return (
     <div className="w-full min-w-0 sm:w-56 sm:shrink-0">
       <div className="relative aspect-video w-full overflow-hidden rounded-md border bg-muted">
-        {showPicture ? (
+        {playing ? (
+          /*
+             `preload="metadata"` rather than "none": it is what lets the
+             browser tell us the link is dead BEFORE anybody presses play, which
+             is the difference between a soft fallback and a dead control. It
+             fetches a few KB from Meta's CDN — the browser's own request to an
+             already-signed URL, not a Graph call, so none of the ad account's
+             rate limit is spent on it.
+
+             NO autoplay, in any form. A showroom laptop that starts playing an
+             advert's audio because somebody expanded a table row is how a
+             screen gets switched off. `controls` and nothing else.
+
+             `object-contain` on black because a vertical reel in a 16:9 frame
+             would otherwise be cropped to its middle third — which is exactly
+             the recognition this card exists to support.
+          */
+          <video
+            src={playing.videoUrl}
+            poster={playing.posterUrl ?? undefined}
+            controls
+            playsInline
+            preload="metadata"
+            aria-label={`Play the advert: ${alt}`}
+            onError={() => setVideoBroken(true)}
+            className="h-full w-full bg-black object-contain"
+          >
+            This browser cannot play the advert&rsquo;s video.
+          </video>
+        ) : showPoster ? (
           /* eslint-disable-next-line @next/next/no-img-element --
              Meta's CDN thumbnail is a remote, short-lived URL: next/image would
              need the host allow-listed and would cache a picture that expires. */
           <img
-            src={creative.thumbnailUrl as string}
-            alt={creative.headline ?? "The advert's creative"}
+            src={poster as string}
+            alt={alt}
             onError={() => setPictureBroken(true)}
             className="h-full w-full object-cover"
           />
         ) : (
-          /* Which of the two it is, said out loud. A grey box that might mean
-             either leaves a reader wondering whether the count is broken too. */
+          /* WHICH failure it is, said out loud. A grey box that might mean an
+             expired link, a video Meta never sent or a text-only advert is a
+             bug report waiting to be filed against the counts beside it. */
           <span className="flex h-full w-full items-center justify-center px-3 text-center text-[11px] text-muted-foreground">
-            {creative.thumbnailUrl
-              ? "Meta's picture of this advert has expired"
-              : "This advert had no picture"}
+            {emptyMediaMessage(preview, { pictureBroken, videoBroken })}
           </span>
         )}
       </div>
+
+      {/* The caveat under the frame rather than over the picture: overlaid prose
+          on somebody's creative is unreadable at 375px. */}
+      <MediaNote preview={preview} videoBroken={videoBroken} hasPoster={showPoster} />
+
       {creative.headline ? (
         <p className="mt-2 text-sm font-medium leading-snug">{creative.headline}</p>
       ) : null}
@@ -770,11 +875,121 @@ function CreativeCard({
           rel="noopener noreferrer"
           className="mt-1.5 inline-block text-xs underline underline-offset-2"
         >
-          Open the advert
+          {/* Where the link GOES, from the referral's own source host — Meta
+              cannot be embedded (every surface sends X-Frame-Options: DENY), so
+              this leaves the product, and saying where is the least it can do.
+              Never "Unknown source": an unreadable host falls back to the plain
+              wording rather than labelling the destination with a guess. */}
+          Open the advert{creative.platform ? ` on ${platformLabel(creative.platform)}` : ""}
         </a>
       ) : null}
     </div>
   );
+}
+
+/**
+ * What to write inside an empty frame, when there is not even a poster to show.
+ *
+ * One sentence per failure. What they have in common is that none of them casts
+ * doubt on the count beside it, because none of them is a counting problem —
+ * which is exactly what a reader assumes when a picture is missing and nothing
+ * says why.
+ */
+function emptyMediaMessage(
+  preview: CreativePreview,
+  broken: { pictureBroken: boolean; videoBroken: boolean },
+): string {
+  /*
+   * The poster was offered and the browser refused it: the most specific thing
+   * we know, whatever the payload said — and NO CAUSE IS NAMED.
+   *
+   * It used to end "— its link has run out", which was an inference dressed as
+   * a measurement, and provably the wrong one. All that happened is that the
+   * `img` fired `error`, and that looks identical for a transient network
+   * failure, a blocked request and a CDN hiccup. Worse, the expiry cannot be
+   * the explanation here: a poster is only ever handed to the browser when
+   * `creativePreview` found its expiry unreadable or still in the FUTURE — an
+   * expired one is withheld, and the frame then carries the `picture-expired`
+   * sentence instead. So the one cause the copy asserted was the one cause
+   * ruled out. Naming a cause this code refuses to infer in `creativePreview`,
+   * on the screen built to be believed about counts, is the house rule broken
+   * in its own showcase.
+   *
+   * `preview.kind === "picture"` rides along for the type checker rather than
+   * for a second behaviour: an image advert reaches an empty frame ONLY through
+   * `pictureBroken` (its poster is non-null and live by construction, so the
+   * frame renders the `img`), and folding it in here is what lets the switch
+   * below stay exhaustive without a dead arm of its own.
+   */
+  if (broken.pictureBroken || preview.kind === "picture") {
+    return "Meta's picture of this advert would not load";
+  }
+  switch (preview.kind) {
+    case "video":
+      // Only reachable once the player has errored and there is no poster left.
+      return "Meta's copy of this video would not load";
+    case "video-expired":
+      return "Meta's video of this advert has expired";
+    case "video-absent":
+      return "Meta sent no video with these enquiries";
+    case "picture-expired":
+      return "Meta's picture of this advert has expired";
+    case "no-picture":
+      return "This advert had no picture";
+  }
+}
+
+/**
+ * The line under the frame: what expired, when, and what would bring it back.
+ *
+ * "Reload the page" would be a LIE and is deliberately not offered. The
+ * referral is sent once, with the customer's first message, and Meta's video
+ * node refuses to re-mint a Page-owned creative's URL — so nothing on our side
+ * can refresh a dead link. What genuinely helps is a NEWER enquiry from the
+ * same advert, which arrives carrying its own fresh pair of URLs, and the
+ * server samples the newest threads first precisely so that one gets used.
+ */
+function MediaNote({
+  preview,
+  videoBroken,
+  hasPoster,
+}: {
+  preview: CreativePreview;
+  videoBroken: boolean;
+  hasPoster: boolean;
+}) {
+  const poster = hasPoster ? " — this is the poster frame" : "";
+  const note = (() => {
+    if (preview.kind === "video" && videoBroken) {
+      return `Meta's copy of this video would not load${poster}. A newer enquiry from this advert will arrive with a fresh link.`;
+    }
+    switch (preview.kind) {
+      case "video":
+        // Said while it still plays, so the day it stops is not a mystery.
+        return "Meta's own copy of the advert. The link expires a few days after the enquiry arrives.";
+      case "video-expired":
+        // `expiryDate` and NOT `threadStamp`: this only renders once the expiry
+        // is in the past, and on a four-day signature "expired earlier today"
+        // is an everyday case — which `threadStamp` would write as a bare
+        // "4:38 PM". See `expiryDate`.
+        return `Meta's link to this video ran out on ${
+          expiryDate(preview.expiredAt) || "an earlier date"
+        }, so it cannot be played${poster}. A newer enquiry from this advert will arrive with a fresh link.`;
+      case "video-absent":
+        return `Meta called this a video advert and sent no video with the enquiry${poster}.`;
+      case "picture-expired":
+        return `Meta's link to this picture ran out on ${
+          expiryDate(preview.expiredAt) || "an earlier date"
+        }. A newer enquiry from this advert will arrive with a fresh one.`;
+      case "picture":
+      case "no-picture":
+        // An image advert that loaded, and a text-only advert, need no excuse.
+        return null;
+    }
+  })();
+
+  if (!note) return null;
+  return <p className="mt-1.5 text-[11px] leading-snug text-muted-foreground">{note}</p>;
 }
 
 /** One labelled fact in the advert panel. */

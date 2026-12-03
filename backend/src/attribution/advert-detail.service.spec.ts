@@ -80,6 +80,19 @@ const headOffice = user('head_office', ['mumbai-bandra', 'mumbai-borivali', 'ind
 
 const AD_ID = '120256795604450226';
 
+/**
+ * A signed Meta CDN expiry, four days out — the lifetime measured on every
+ * asset of the live ad account on 3 Dec 2026.
+ *
+ * Computed from the clock rather than written down, because `signedUrlExpiry`
+ * refuses an `oe` absurdly far from now (a stamp that lands in 1974 is a query
+ * parameter that means something else), and a hard-coded hex value would
+ * silently start being refused as the file aged.
+ */
+const EXPIRY = new Date(Math.floor(Date.now() / 1000) * 1000 + 4 * 24 * 60 * 60 * 1000);
+const OE = Math.floor(EXPIRY.getTime() / 1000).toString(16);
+const EXPIRES_AT = EXPIRY.toISOString();
+
 /** The branch ids that reached the aggregate, in the order the SQL names them. */
 function branchParams(query: Prisma.Sql): string[] {
   // organisationId, then the ad id, then `since`, then one per scoped branch.
@@ -273,7 +286,7 @@ describe('AdvertDetailService figures', () => {
               source_id: AD_ID,
               headline: 'Diwali edit',
               source_url: 'https://www.instagram.com/p/abc',
-              thumbnail_url: 'https://scontent.example/new.jpg',
+              thumbnail_url: 'https://scontent.fbom1-1.fna.fbcdn.net/new.jpg',
             },
           },
         },
@@ -319,8 +332,15 @@ describe('AdvertDetailService figures', () => {
       headline: 'Diwali edit',
       body: null,
       sourceUrl: 'https://www.instagram.com/p/abc',
-      thumbnailUrl: 'https://scontent.example/new.jpg',
+      thumbnailUrl: 'https://scontent.fbom1-1.fna.fbcdn.net/new.jpg',
       platform: 'instagram',
+      // This referral carries no `media_type` at all — the older shape, and
+      // the one most stored threads have. Reported as "Meta did not say"
+      // rather than guessed at as an image.
+      mediaType: null,
+      videoUrl: null,
+      videoExpiresAt: null,
+      thumbnailExpiresAt: null,
     });
     expect(report.creativeThreadsRead).toBe(1);
   });
@@ -363,6 +383,7 @@ describe('AdvertDetailService figures', () => {
     ]);
     const meta = {
       resolve: async () => ({
+        adName: 'blue diamond 24/11 broad',
         adSetId: '120256795581750226',
         adSetName: 'Lead Campaign Kala Ghoda',
         campaignId: '120256795581730226',
@@ -374,5 +395,81 @@ describe('AdvertDetailService figures', () => {
     expect(report.named).toBe(true);
     expect(report.campaignName).toBe('blue diamond 24/11');
     expect(report.adSetName).toBe('Lead Campaign Kala Ghoda');
+    // The ADVERT's own name, which arrived on the same cached Graph request as
+    // the other two. It is the only Meta-side fact that tells two creatives of
+    // one ad set apart — without it, three videos rendered three rows all
+    // reading "Lead Campaign Kala Ghoda".
+    expect(report.adName).toBe('blue diamond 24/11 broad');
+  });
+
+  it('plays the video the customer was shown, straight off their own referral', async () => {
+    /*
+     * TIER 1, AND THE ONLY ROUTE TO IT.
+     *
+     * The Graph's video node refuses every one of this account's creatives
+     * (`(#10) Application does not have permission for this action`: 2,417
+     * creatives carry a video, 0 are readable, because all of them are
+     * Page-owned), the ad-preview iframe needs the viewer logged into Facebook,
+     * and Instagram's embed sends `X-Frame-Options: DENY`. Meta's referral, on
+     * the other hand, carries `media_type` and `video_url` on the customer's
+     * own first message — already stored verbatim on `Message.payload` — so
+     * this works with no ad account, no permission, and an expired token.
+     */
+    const { prisma } = capturingPrisma([
+      [platformRow({ platform: 'instagram', enquiries: 3n })],
+      [
+        {
+          payload: {
+            referral: {
+              source_id: AD_ID,
+              headline: 'Diwali edit',
+              media_type: 'video',
+              video_url: `https://video.xx.fbcdn.net/v/t42/reel.mp4?oe=${OE}`,
+              thumbnail_url: `https://scontent.fbom1-1.fna.fbcdn.net/poster.jpg?oe=${OE}`,
+              source_url: 'https://www.instagram.com/p/abc',
+            },
+          },
+        },
+      ],
+    ]);
+
+    const report = await detail(prisma).detail(headOffice, AD_ID);
+
+    expect(report.creative?.mediaType).toBe('video');
+    expect(report.creative?.videoUrl).toBe(
+      `https://video.xx.fbcdn.net/v/t42/reel.mp4?oe=${OE}`,
+    );
+    // Both signed URLs expire, independently, and the panel has to tell an
+    // expired link apart from an advert that never had a video — so the expiry
+    // is read here, once, rather than in every reader.
+    expect(report.creative?.videoExpiresAt).toBe(EXPIRES_AT);
+    expect(report.creative?.thumbnailExpiresAt).toBe(EXPIRES_AT);
+  });
+
+  it('does not offer a player when Meta called it a video and sent none', async () => {
+    // A dead play button is worse than no play button: it reads as a broken
+    // screen, and the screen's whole job is to be believed about counts. The
+    // payload says "video, no URL" and the panel draws the poster frame with
+    // that stated beneath it.
+    const { prisma } = capturingPrisma([
+      [platformRow({ platform: 'instagram', enquiries: 3n })],
+      [
+        {
+          payload: {
+            referral: {
+              source_id: AD_ID,
+              media_type: 'video',
+              thumbnail_url: 'https://scontent.fbom1-1.fna.fbcdn.net/poster.jpg',
+            },
+          },
+        },
+      ],
+    ]);
+
+    const report = await detail(prisma).detail(headOffice, AD_ID);
+
+    expect(report.creative?.mediaType).toBe('video');
+    expect(report.creative?.videoUrl).toBeNull();
+    expect(report.creative?.thumbnailUrl).toBe('https://scontent.fbom1-1.fna.fbcdn.net/poster.jpg');
   });
 });

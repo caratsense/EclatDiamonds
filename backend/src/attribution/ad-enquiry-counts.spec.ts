@@ -28,7 +28,8 @@ describe('enquiries per advert', () => {
     campaignId: string | null,
     campaignName: string | null,
     adSetName: string | null = null,
-  ): ResolvedAdvert => ({ campaignId, campaignName, adSetName });
+    adName: string | null = null,
+  ): ResolvedAdvert => ({ campaignId, campaignName, adSetName, adName });
 
   const tally = (over: Partial<AdEnquiryTally> & { adId: string }): AdEnquiryTally => ({
     storeId: null,
@@ -229,6 +230,47 @@ describe('enquiries per advert', () => {
     expect(rows[0].adverts[0].adSetName).toBe('Lead Campaign Kala Ghoda');
     expect(rows[0].adverts[0].named).toBe(true);
   });
+
+  it('carries the advert’s own name beside the ad set it shares with its siblings', () => {
+    /*
+     * THE BUG THIS FIXES: three creatives of one ad set rendered three
+     * identical rows, because `adSetName` is the BRANCH's name and every
+     * creative in the set has it. Meta's `name` on the ad itself is the only
+     * fact that separates them, and it now arrives on the same cached Graph
+     * request as the rest — so both must reach the row, the advert's own name
+     * to identify it and the ad set to say which showroom it was for.
+     */
+    const rows = groupAdEnquiries(
+      [
+        tally({ adId: 'ad-1', enquiries: 7 }),
+        tally({ adId: 'ad-2', enquiries: 4 }),
+      ],
+      new Map([
+        ['ad-1', named('c1', 'Lead Campaign', 'Lead Campaign Kala Ghoda', 'blue diamond 24/11')],
+        ['ad-2', named('c1', 'Lead Campaign', 'Lead Campaign Kala Ghoda', 'polki set 01/12')],
+      ]),
+    );
+
+    const adverts = rows[0].adverts;
+    expect(adverts.map((a) => a.adName)).toEqual(['blue diamond 24/11', 'polki set 01/12']);
+    expect(adverts.map((a) => a.adSetName)).toEqual([
+      'Lead Campaign Kala Ghoda',
+      'Lead Campaign Kala Ghoda',
+    ]);
+  });
+
+  it('counts an advert Meta named and placed nowhere as named', () => {
+    // A `name` and nothing else is still an answer to "which advert is this",
+    // and the row must not be labelled "nothing known from Meta" when the one
+    // thing the screen needs is exactly what came back.
+    const rows = groupAdEnquiries(
+      [tally({ adId: 'ad-1', enquiries: 1 })],
+      new Map([['ad-1', named(null, null, null, 'blue diamond 24/11')]]),
+    );
+
+    expect(rows[0].adverts[0].named).toBe(true);
+    expect(rows[0].adverts[0].adName).toBe('blue diamond 24/11');
+  });
 });
 
 /**
@@ -248,7 +290,8 @@ describe('the adverts beneath a campaign', () => {
     campaignId: string | null,
     campaignName: string | null,
     adSetName: string | null = null,
-  ): ResolvedAdvert => ({ campaignId, campaignName, adSetName });
+    adName: string | null = null,
+  ): ResolvedAdvert => ({ campaignId, campaignName, adSetName, adName });
 
   const tally = (over: Partial<AdEnquiryTally> & { adId: string }): AdEnquiryTally => ({
     storeId: null,

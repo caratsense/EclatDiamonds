@@ -6,6 +6,25 @@ import { META_ADS_PROVIDER_CODE } from './meta-asset-ownership.service';
 
 /** What an ad id resolves to. Every field is optional — Meta may omit any of them. */
 export interface MetaAdMetadata {
+  /**
+   * The ADVERT's own name, as typed in Ads Manager ("blue diamond 24/11 broad").
+   *
+   * Added because the ad-set name is NOT an advert's identity: the marketing
+   * team names ad sets after a branch, so three creatives of one ad set all
+   * came back "Lead Campaign Kala Ghoda" and the ad-analytics drill-down
+   * rendered three identical rows — which is exactly the thing the drill-down
+   * was built to tell apart.
+   *
+   * It costs nothing to ask for. It is one more field on the SAME request, in
+   * the SAME six-hour cache, under the SAME `ads_read` scope — measured against
+   * the live account on 3 Dec 2026, `fields=id,name,adset{id,name},
+   * campaign{id,name}` returned `"name":"ECLAT DEMO AD"` on the first try. No
+   * extra Graph call, no extra permission, no App Review.
+   *
+   * Null when Meta omits it, which the callers must render as the ad-set name
+   * or the bare ad id rather than as a blank.
+   */
+  adName: string | null;
   adSetId: string | null;
   adSetName: string | null;
   campaignId: string | null;
@@ -141,9 +160,15 @@ export class MetaAdMetadataService {
         organisationId,
         integration.id,
         adId,
-        { fields: 'id,adset{id,name},campaign{id,name}' },
+        // `name` is the ADVERT's own name and rides along free — same request,
+        // same cache entry, same `ads_read` scope the campaign name already
+        // proves is on the token. It is here rather than in a second lookup
+        // because a second lookup per advert is what the six-hour cache and the
+        // ranking's own lookup cap exist to avoid.
+        { fields: 'id,name,adset{id,name},campaign{id,name}' },
       );
       return {
+        adName: text(response?.name),
         adSetId: text(response?.adset?.id),
         adSetName: text(response?.adset?.name),
         campaignId: text(response?.campaign?.id),
@@ -181,6 +206,8 @@ export class MetaAdMetadataService {
 
 interface GraphAdResponse {
   id?: string;
+  /** The advert's own name. Meta omits the key entirely for an unnamed ad. */
+  name?: string;
   adset?: { id?: string; name?: string };
   campaign?: { id?: string; name?: string };
 }

@@ -62,6 +62,9 @@ export interface AdvertPlatformSplit {
   replied: number;
 }
 
+/** What Meta said the advert's media was. Null means Meta did not say. */
+export type CreativeMediaType = "image" | "video" | null;
+
 /** The advert as the customer saw it, read back off their own first message. */
 export interface AdvertCreative {
   headline: string | null;
@@ -75,6 +78,33 @@ export interface AdvertCreative {
    */
   thumbnailUrl: string | null;
   platform: string | null;
+
+  /** Meta's own `media_type` on the referral: "image", "video", or unstated. */
+  mediaType: CreativeMediaType;
+  /**
+   * THE VIDEO THE CUSTOMER WAS SHOWN, playable.
+   *
+   * It comes off the referral on their own first message and nowhere else.
+   * Meta's Graph refuses every one of this account's creative videos — they are
+   * all Page-owned, which answers `(#10) Application does not have permission
+   * for this action` — the ad-preview iframe needs the VIEWER logged into
+   * Facebook, and Instagram's embed sends `X-Frame-Options: DENY`. So this URL
+   * is the only route to a player, and it needs no token at all.
+   *
+   * Null for an image advert, a text advert, and for a video advert whose
+   * referral carried no link. Those are different sentences on the screen.
+   */
+  videoUrl: string | null;
+  /**
+   * When `videoUrl` stops working, read server-side out of the URL's own `oe=`
+   * signature — about four days after the enquiry arrived, measured.
+   *
+   * NULL IS NOT EXPIRED. It means the signature could not be read, and a video
+   * that might play must be offered rather than refused.
+   */
+  videoExpiresAt: string | null;
+  /** The same for the poster frame. The two expire independently. */
+  thumbnailExpiresAt: string | null;
 }
 
 export interface AdvertDetail {
@@ -93,6 +123,12 @@ export interface AdvertDetail {
   campaignId: string | null;
   campaignName: string | null;
   adSetName: string | null;
+  /**
+   * The ADVERT's own name in Ads Manager. The ranking row carries it too, which
+   * is where it is rendered — every creative in one ad set shares `adSetName`,
+   * so three videos were rendering as three identical rows.
+   */
+  adName: string | null;
   /** False when Meta told us nothing, or was not asked. The panel still opens. */
   named: boolean;
 

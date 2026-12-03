@@ -89,6 +89,11 @@ export interface ResolvedAdvert {
   campaignId: string | null;
   campaignName: string | null;
   adSetName: string | null;
+  /**
+   * The ADVERT's own name in Ads Manager, which is the only thing Meta knows
+   * that tells two creatives of one ad set apart. Null when Meta omits it.
+   */
+  adName: string | null;
 }
 
 /** One branch's share of an advert's or a campaign's enquiries. */
@@ -105,8 +110,23 @@ export interface AdEnquiryAdvert {
   /**
    * The ad set, which is how the marketing team names a branch ("Lead Campaign
    * Kala Ghoda"). Null when Meta would not say.
+   *
+   * IT IS NOT THE ADVERT'S IDENTITY, which is the whole reason `adName` is
+   * beside it: every creative in one ad set shares this string, so a campaign
+   * running three videos rendered three rows all reading "Lead Campaign Kala
+   * Ghoda". It is still carried because it is where the BRANCH is encoded, and
+   * the screen shows it as context under the advert's own name.
    */
   adSetName: string | null;
+  /**
+   * The advert's own name in Ads Manager ("blue diamond 24/11 broad").
+   *
+   * Free: one more field on the Graph request `MetaAdMetadataService` already
+   * makes per advert, inside the same six-hour cache and under the same
+   * `ads_read` scope. Null when Meta omits it — the screen then falls back to
+   * the ad-set name and then to the bare id, and never renders a blank.
+   */
+  adName: string | null;
   enquiries: number;
   replied: number;
   /** Null when nothing arrived — a percentage of nothing is not 0%. */
@@ -176,14 +196,21 @@ export function groupAdEnquiries(
       advert = {
         adId: row.adId,
         adSetName: meta?.adSetName ?? null,
+        adName: meta?.adName ?? null,
         enquiries: 0,
         replied: 0,
         repliedPct: null,
         unrouted: 0,
         branches: [],
-        // Named by anything at all — a campaign or just an ad set. A campaign
-        // Meta answered with an empty name is no more use than silence.
-        named: !!(meta?.campaignId || meta?.campaignName || meta?.adSetName),
+        // Named by anything at all — a campaign, an ad set, or the advert's own
+        // name. A campaign Meta answered with an empty name is no more use than
+        // silence.
+        named: !!(
+          meta?.campaignId ||
+          meta?.campaignName ||
+          meta?.adSetName ||
+          meta?.adName
+        ),
       };
       adverts.set(row.adId, advert);
     }

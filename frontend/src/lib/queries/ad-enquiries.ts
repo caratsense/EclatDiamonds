@@ -26,6 +26,16 @@ export interface AdEnquiryAdvert {
   adId: string;
   /** The ad set, which is how the marketing team names a branch. Null when Meta would not say. */
   adSetName: string | null;
+  /**
+   * The advert's own name in Ads Manager ("blue diamond 24/11 broad").
+   *
+   * The only thing Meta knows that tells two creatives of ONE ad set apart:
+   * every advert in an ad set carries the same `adSetName`, so a campaign
+   * running three videos rendered three rows all reading "Lead Campaign Kala
+   * Ghoda". Sent on every advert — null when Meta omits the name, never
+   * missing — and the row falls back to the ad set and then to the bare id.
+   */
+  adName: string | null;
   enquiries: number;
   /** Threads where the customer sent a SECOND inbound message. */
   replied: number;

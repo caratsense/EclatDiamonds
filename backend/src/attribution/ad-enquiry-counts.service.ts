@@ -296,6 +296,7 @@ export class AdEnquiryCountsService {
               campaignId: meta.campaignId,
               campaignName: meta.campaignName,
               adSetName: meta.adSetName,
+              adName: meta.adName,
             }
           : null,
       );

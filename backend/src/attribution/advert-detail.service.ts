@@ -13,6 +13,7 @@ import {
   pinnedWindow,
   summarisePlatforms,
   type AdvertDetail,
+  type CreativeCandidate,
   type PlatformTally,
 } from './advert-detail';
 
@@ -119,6 +120,7 @@ export class AdvertDetailService {
       campaignId: null,
       campaignName: null,
       adSetName: null,
+      adName: null,
       named: false,
       firstEnquiryAt: null,
       lastEnquiryAt: null,
@@ -140,7 +142,21 @@ export class AdvertDetailService {
     }));
 
     const sampled = await this.creativeSample(user.organisationId, id, since, branchScope);
-    const cards = sampled.map((row) => adCardFrom(extractMetaReferral(row.payload)));
+    /*
+     * The card AND the referral it came off, kept together per thread.
+     *
+     * `adCardFrom` projects the headline, the body, the deep link and the
+     * poster frame; the VIDEO sits on two keys it does not project
+     * (`media_type`, `video_url`), which `AdReferral.raw` has been storing
+     * verbatim all along. Carrying the pair means `pickCreative` chooses one
+     * customer's message whole — pulling the video out of a second array
+     * indexed in parallel is precisely how a video ends up stitched to another
+     * message's headline.
+     */
+    const candidates: CreativeCandidate[] = sampled.map((row) => {
+      const referral = extractMetaReferral(row.payload);
+      return { card: adCardFrom(referral), raw: referral?.raw ?? null };
+    });
 
     // LAST, and only for an advert that genuinely has enquiries this caller may
     // see — see the class comment. Normally free: the ranking filled the same
@@ -152,15 +168,19 @@ export class AdvertDetailService {
       campaignId: meta?.campaignId ?? null,
       campaignName: meta?.campaignName ?? null,
       adSetName: meta?.adSetName ?? null,
+      // The advert's own name, which came back on the request that was already
+      // being made — see `MetaAdMetadata.adName`. It is what tells two
+      // creatives of one ad set apart on the row above this panel.
+      adName: meta?.adName ?? null,
       // The same test `groupAdEnquiries` applies: named by anything at all. A
       // campaign Meta answered with an empty name is no more use than silence.
-      named: !!(meta?.campaignId || meta?.campaignName || meta?.adSetName),
+      named: !!(meta?.campaignId || meta?.campaignName || meta?.adSetName || meta?.adName),
       // MIN and MAX of the per-platform MINs and MAXes — the aggregate already
       // did the work per group, so the overall pair needs no second query.
       firstEnquiryAt: edge(rows.map((r) => r.first_at), 'min'),
       lastEnquiryAt: edge(rows.map((r) => r.last_at), 'max'),
       platforms: summarisePlatforms(tallies),
-      creative: pickCreative(cards),
+      creative: pickCreative(candidates),
       creativeThreadsRead: sampled.length,
     };
   }
@@ -217,11 +237,18 @@ export class AdvertDetailService {
    * The first inbound message of the newest few threads from this advert.
    *
    * The referral — headline, body copy, deep link, Meta's thumbnail of the
-   * creative — rides on that one message and nowhere else, so this is the only
-   * place the creative can be read from without a Graph call. Newest first
-   * because the thumbnail URL expires; capped at `CREATIVE_SAMPLE` because one
-   * ad id is one creative, so every row would say the same thing and reading
-   * 167 payloads to learn it once is pure cost.
+   * creative, and for a video advert the VIDEO — rides on that one message and
+   * nowhere else, so this is the only place the creative can be read from
+   * without a Graph call. It is also the only place the video can be read from
+   * AT ALL: Meta's video node refuses a Page-owned video under our scopes, and
+   * every one of this account's creatives is Page-owned (see `advert-detail.ts`).
+   *
+   * NEWEST FIRST, and that ordering now does real work. Both signed URLs expire
+   * about four days after the referral arrives and nothing can re-mint them, so
+   * the freshest copy of the same creative is the difference between a player
+   * and a line of apology. Capped at `CREATIVE_SAMPLE` because one ad id is one
+   * creative, so every row describes the same advert and reading 167 payloads
+   * to learn it once is pure cost.
    *
    * LATERAL rather than a join on the whole message table: it takes exactly one
    * row per thread, on the `(conversationId, sentAt)` index, and never
