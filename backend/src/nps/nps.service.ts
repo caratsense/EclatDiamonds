@@ -23,6 +23,7 @@ import {
 } from './nps-match';
 import {
   NpsSheetNames,
+  SheetTable,
   SkippedRow,
   mapFollowupRows,
   mapResponseRows,
@@ -320,6 +321,28 @@ export class NpsService {
       throw new BadRequestException('No file uploaded. Attach the NPS sheet as `file`.');
     }
     const tables = await readNpsUpload(file.buffer, file.originalname, names);
+    const { responses, followups } = await this.importTables(user.organisationId, tables);
+
+    // Counts only: an NPS row is a named customer's opinion of the shop, and a
+    // log line is the last place that should hold it.
+    this.logger.log(
+      `NPS import by ${user.id}: responses ${summarise(responses)}, follow-ups ${summarise(followups)}`,
+    );
+    return { file: file.originalname ?? null, sheetNames: tables.sheetNames, responses, followups };
+  }
+
+  /**
+   * Two tabs to records, whatever carried them here.
+   *
+   * Extracted so the uploaded workbook and the Google Sheet sync land through
+   * ONE path. They had been one body of code with two callers waiting to
+   * happen, and the half that drifts first is always the scheduled one — it has
+   * nobody watching the screen when a column stops matching.
+   */
+  async importTables(
+    organisationId: string,
+    tables: { responses: SheetTable | null; followups: SheetTable | null },
+  ): Promise<{ responses: NpsSheetImportSummary | null; followups: NpsSheetImportSummary | null }> {
     /*
      * Sheet timestamps carry no offset, so they are read as the shop's own wall
      * clock — see `parseNpsTimestamp`. The tenant's branches are all in one
@@ -331,7 +354,7 @@ export class NpsService {
 
     let responses: NpsSheetImportSummary | null = null;
     if (tables.responses && responseRows) {
-      const counts = await this.importResponses(user.organisationId, responseRows.rows);
+      const counts = await this.importResponses(organisationId, responseRows.rows);
       responses = {
         sheet: tables.responses.name,
         ...counts,
@@ -342,7 +365,7 @@ export class NpsService {
 
     let followups: NpsSheetImportSummary | null = null;
     if (tables.followups && followupRows) {
-      const counts = await this.importFollowups(user.organisationId, followupRows.rows);
+      const counts = await this.importFollowups(organisationId, followupRows.rows);
       followups = {
         sheet: tables.followups.name,
         ...counts,
@@ -351,12 +374,7 @@ export class NpsService {
       };
     }
 
-    // Counts only: an NPS row is a named customer's opinion of the shop, and a
-    // log line is the last place that should hold it.
-    this.logger.log(
-      `NPS import by ${user.id}: responses ${summarise(responses)}, follow-ups ${summarise(followups)}`,
-    );
-    return { file: file.originalname ?? null, sheetNames: tables.sheetNames, responses, followups };
+    return { responses, followups };
   }
 
   /**

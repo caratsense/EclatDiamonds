@@ -18,6 +18,7 @@ import { PRODUCT_NAME } from '../common/brand';
 import { businessDate, dateOnly, resolveTz, zonedParts } from '../common/tz.util';
 import { HrmsService } from '../hrms/hrms.service';
 import { PayrollService } from '../hrms/payroll.service';
+import { NpsSyncService } from '../nps/nps-sync.service';
 import { GOLD_RATE_JOB, GoldRateService } from '../integrations/gold-rate.service';
 import { JobRunnerService } from './job-runner.service';
 import { packMaintainsMetalRates } from '../config/entitlements';
@@ -88,6 +89,7 @@ export class SchedulerService {
     private readonly dsrDigest: DsrDigestService,
     private readonly loyaltyApi: LoyaltyApiService,
     private readonly payroll: PayrollService,
+    private readonly npsSheets: NpsSyncService,
   ) {}
 
   /**
@@ -326,6 +328,34 @@ export class SchedulerService {
       }
     } catch (e) {
       this.logger.error(`Visit feedback sweep failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  /**
+   * Her Google Form responses, pulled in.
+   *
+   * Fifteen minutes because somebody watching the screen after a customer
+   * submits should see it without being told to wait an hour, and because two
+   * sheet reads per tenant is nothing. It is a POLL rather than a push: Google
+   * Forms can push, but only through a script installed on each form, and a
+   * script she has to reinstall every time she edits the form is a sync that
+   * stops working without telling anybody.
+   *
+   * Failures are recorded per tenant inside `runAll` — one shop un-sharing a
+   * sheet must not stop the next shop syncing.
+   */
+  @Cron('*/15 * * * *', { name: 'nps.sheet-sync' })
+  async syncNpsSheets(): Promise<void> {
+    if (!this.enabled) return;
+    try {
+      const res = await this.npsSheets.runAll();
+      if (res.ran || res.failed) {
+        this.logger.log(`NPS sheet sync: ${res.ran} synced, ${res.failed} failed`);
+      }
+    } catch (e) {
+      this.logger.error(
+        `NPS sheet sync failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
   }
 

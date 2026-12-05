@@ -18,6 +18,8 @@ import { Roles } from '../auth/roles.decorator';
 import { StoreHeader } from '../common/store-header.decorator';
 import { NpsImportDto } from './dto/nps-import.dto';
 import { NpsService } from './nps.service';
+import { NpsSyncService } from './nps-sync.service';
+import { NpsSyncConnectDto } from './dto/nps-sync.dto';
 import { NPS_STAGES, NpsStage } from './nps-stage';
 
 /**
@@ -47,7 +49,10 @@ const NPS_IMPORT_UPLOAD_OPTIONS = {
 @Roles('store_manager')
 @Controller('crm/nps')
 export class NpsController {
-  constructor(private readonly nps: NpsService) {}
+  constructor(
+    private readonly nps: NpsService,
+    private readonly sync: NpsSyncService,
+  ) {}
 
   /** The stage vocabulary, so the UI filter cannot drift from the server's. */
   @Get('stages')
@@ -139,5 +144,46 @@ export class NpsController {
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('X-Row-Count', String(rows));
     res.send(buffer);
+  }
+
+  /* ------------------------------------------------- Google Sheets syncing */
+
+  /**
+   * What the settings panel draws: the saved links, the last run, and the
+   * address she has to share the sheets with.
+   *
+   * `serverReady` is separate from `status` on purpose. A tenant with no
+   * credentials on the server cannot fix anything by pasting a better link, and
+   * a screen that told her to try again would be sending her in circles.
+   */
+  @Get('sync')
+  syncStatus(@CurrentUser() user: AuthUser) {
+    return this.sync.status(user.organisationId);
+  }
+
+  /**
+   * Save the links, after reading both.
+   *
+   * A POST that tests before it writes: a saved-but-unreadable connection is a
+   * screen that claims to be syncing and is not, which is worse than no
+   * connection at all.
+   */
+  @Post('sync')
+  @RateLimit('expensive')
+  connect(@CurrentUser() user: AuthUser, @Body() body: NpsSyncConnectDto) {
+    return this.sync.connect(user, body);
+  }
+
+  /**
+   * Pull now.
+   *
+   * The same code path as the fifteen-minute schedule, so a person watching
+   * this button succeed has proved the unattended run too. Rate-limited as
+   * expensive: it is two Google reads and an import.
+   */
+  @Post('sync/run')
+  @RateLimit('expensive')
+  runSync(@CurrentUser() user: AuthUser) {
+    return this.sync.runFor(user.organisationId);
   }
 }

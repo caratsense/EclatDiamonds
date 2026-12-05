@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Gauge, Inbox, Loader2, Upload } from "lucide-react";
+import { Gauge, Inbox, Link2, Loader2, RefreshCw, Upload } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -16,7 +16,10 @@ import {
   type NpsSheetImportSummary,
   type NpsStage,
   type NpsUpdateRow,
+  useConnectNpsSheets,
   useImportNpsSheet,
+  useNpsSyncStatus,
+  useRunNpsSync,
   useNpsResponses,
   useNpsUpdates,
 } from "@/lib/queries/nps";
@@ -66,6 +69,215 @@ const when = (iso: string | null) =>
  * question that screen does not ask. Responses IS the list of what the
  * workbook holds, so the upload sits there and Updates says where to find it.
  */
+/**
+ * The live connection to her Google Sheets.
+ *
+ * ## Why this sits above the upload rather than replacing it
+ *
+ * The client's instruction was that responses should reach us without anybody
+ * uploading anything — she pastes the links and the rows arrive. That is this
+ * panel. The upload below it stays for the two cases the sync cannot serve: a
+ * one-off backfill from a workbook that is no longer the live form, and the
+ * day Google is unreachable and somebody needs the numbers now. Both land
+ * through the same importer, so neither can produce rows the other would not.
+ *
+ * ## Why the service-account address is the loudest thing here
+ *
+ * Every failure of this feature is the same failure: the sheet is not shared
+ * with us. Google answers 404 rather than 403 for a sheet it will not show us,
+ * so there is no way to tell "wrong link" from "not shared" at the API — which
+ * makes the address the single most useful thing on the screen, and worth a
+ * copy button rather than a sentence somebody has to retype.
+ */
+function NpsSheetSync() {
+  const status = useNpsSyncStatus();
+  const connect = useConnectNpsSheets();
+  const runNow = useRunNpsSync();
+
+  const [responsesUrl, setResponsesUrl] = useState("");
+  const [followupsUrl, setFollowupsUrl] = useState("");
+  // Null until the saved links arrive, so typing is not overwritten by a
+  // refetch landing a moment later.
+  const [seeded, setSeeded] = useState(false);
+  if (!seeded && status.data) {
+    setSeeded(true);
+    setResponsesUrl(status.data.responsesUrl ?? "");
+    setFollowupsUrl(status.data.followupsUrl ?? "");
+  }
+
+  const s = status.data;
+
+  if (status.isLoading) {
+    return (
+      <Card>
+        <CardContent className="p-4">
+          <Skeleton className="h-24 w-full" />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  /*
+   * Nothing she does fixes a server with no credentials, so the form is not
+   * even offered — an enabled Save that always fails is worse than an honest
+   * explanation of who has to act.
+   */
+  if (s && !s.serverReady) {
+    return (
+      <Card>
+        <CardContent className="space-y-2 p-4">
+          <div className="flex items-center gap-2">
+            <Link2 className="h-4 w-4 text-muted-foreground" />
+            <p className="text-sm font-medium">Sheet syncing is not set up yet</p>
+            <Badge variant="outline">Needs CaratSense</Badge>
+          </div>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            The Google service account has not been configured on the server, so responses
+            cannot be pulled in automatically yet. Until then, upload the workbook below —
+            it imports exactly the same rows.
+          </p>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  const connected = s?.status === "connected" && !!s?.responsesUrl;
+
+  return (
+    <Card>
+      <CardContent className="space-y-3 p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <Link2 className="h-4 w-4 text-muted-foreground" />
+          <p className="text-sm font-medium">Sync from Google Sheets</p>
+          {connected ? (
+            <Badge variant="secondary">Syncing every 15 minutes</Badge>
+          ) : (
+            <Badge variant="outline">Not connected</Badge>
+          )}
+        </div>
+
+        {s?.serviceAccountEmail ? (
+          <div className="rounded-md bg-muted/50 p-2.5">
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              First, share both sheets in Google with this address as a <strong>Viewer</strong>.
+              Until you do, Google will not let us read them.
+            </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+              <code className="break-all rounded bg-background px-1.5 py-1 text-[11px]">
+                {s.serviceAccountEmail}
+              </code>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(s.serviceAccountEmail ?? "");
+                  toast.success("Address copied.");
+                }}
+              >
+                Copy
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label className="text-xs font-medium" htmlFor="nps-responses-url">
+              NPS responses sheet
+            </label>
+            <Input
+              id="nps-responses-url"
+              value={responsesUrl}
+              onChange={(e) => setResponsesUrl(e.target.value)}
+              placeholder="https://docs.google.com/spreadsheets/…"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="text-xs font-medium" htmlFor="nps-followups-url">
+              Follow-up answers sheet{" "}
+              <span className="font-normal text-muted-foreground">(optional)</span>
+            </label>
+            <Input
+              id="nps-followups-url"
+              value={followupsUrl}
+              onChange={(e) => setFollowupsUrl(e.target.value)}
+              placeholder="Leave empty if it is a tab in the same file"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            onClick={() =>
+              connect.mutate(
+                {
+                  responsesUrl: responsesUrl.trim(),
+                  ...(followupsUrl.trim() ? { followupsUrl: followupsUrl.trim() } : {}),
+                },
+                {
+                  onSuccess: (data) =>
+                    toast.success(
+                      `Connected. Reading “${data.responsesSheet}”${
+                        data.followupsSheet ? ` and “${data.followupsSheet}”` : ""
+                      }.`,
+                    ),
+                  onError: (error) =>
+                    toast.error(apiErrorMessage(error, "That sheet could not be read.")),
+                },
+              )
+            }
+            disabled={!responsesUrl.trim() || connect.isPending}
+          >
+            {connect.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+            {connected ? "Save and test" : "Connect"}
+          </Button>
+
+          {connected ? (
+            <Button
+              variant="outline"
+              onClick={() =>
+                runNow.mutate(undefined, {
+                  onSuccess: (data) => {
+                    const sheets = summaries(data);
+                    const read = sheets.reduce((total, sheet) => total + sheet.received, 0);
+                    toast.success(
+                      read ? `${read} row${read === 1 ? "" : "s"} read.` : "Nothing new.",
+                    );
+                  },
+                  onError: (error) =>
+                    toast.error(apiErrorMessage(error, "The sheet could not be read.")),
+                })
+              }
+              disabled={runNow.isPending}
+            >
+              {runNow.isPending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <RefreshCw className="h-4 w-4" />
+              )}
+              Sync now
+            </Button>
+          ) : null}
+
+          {s?.lastSyncAt ? (
+            <span className="text-xs text-muted-foreground">
+              Last synced {new Date(s.lastSyncAt).toLocaleString()}
+            </span>
+          ) : null}
+        </div>
+
+        {/* The error is Google's own words, which name the sheet and the fix.
+            Shown until a run succeeds, because a sync that quietly stopped is
+            the failure this whole panel exists to make visible. */}
+        {s?.lastError ? (
+          <p className="text-xs leading-relaxed text-destructive">{s.lastError}</p>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}
+
 function NpsSheetUpload() {
   const [file, setFile] = useState<File | null>(null);
   // Bumped after a successful upload: clearing the File state alone leaves the
@@ -361,6 +573,7 @@ export function NpsResponses() {
   const rows = data?.rows ?? [];
   return (
     <div className="space-y-4">
+      <NpsSheetSync />
       <NpsSheetUpload />
       {isLoading ? (
         <Skeleton className="h-64 w-full" />

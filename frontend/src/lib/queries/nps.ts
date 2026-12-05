@@ -157,3 +157,65 @@ export function useNpsResponses(opts: { matchState?: string } = {}) {
     },
   });
 }
+
+/* ------------------------------------------------ Google Sheets connection */
+
+export interface NpsSyncStatus {
+  /** The address she has to share both sheets with. Null if the server has none. */
+  serviceAccountEmail: string | null;
+  /**
+   * Whether the SERVER can sync at all. Separate from `status` because a
+   * missing service account is not something she can fix by pasting a better
+   * link, and a screen that told her to try again would loop her.
+   */
+  serverReady: boolean;
+  responsesUrl: string | null;
+  followupsUrl: string | null;
+  status: string;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+
+export interface NpsSyncConnected {
+  integrationId: string;
+  responsesSheet: string;
+  followupsSheet: string | null;
+  responseRows: number;
+  followupRows: number;
+}
+
+export function useNpsSyncStatus() {
+  return useQuery({
+    queryKey: ["nps", "sync"],
+    queryFn: async () => (await api.get<NpsSyncStatus>("/crm/nps/sync")).data,
+  });
+}
+
+/**
+ * Save the links. The server reads both before it writes, so a success here
+ * means the fifteen-minute job will succeed too — which is the only reason
+ * this is worth pressing rather than just saving and hoping.
+ */
+export function useConnectNpsSheets() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: { responsesUrl: string; followupsUrl?: string }) =>
+      (await api.post<NpsSyncConnected>("/crm/nps/sync", input)).data,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["nps"] });
+      void qc.invalidateQueries({ queryKey: ["feedback"] });
+    },
+  });
+}
+
+/** Pull now, down the same path the schedule uses. */
+export function useRunNpsSync() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async () => (await api.post<NpsImportResult>("/crm/nps/sync/run", {})).data,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["nps"] });
+      void qc.invalidateQueries({ queryKey: ["feedback"] });
+    },
+  });
+}
