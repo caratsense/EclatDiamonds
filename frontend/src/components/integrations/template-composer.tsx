@@ -43,6 +43,10 @@ import {
   CAMPAIGN_VARIABLE_SOURCES,
   type CampaignVariableSource,
 } from "@/lib/queries/campaigns";
+// The catalogue's downscaling primitives, reused rather than re-derived: a
+// second copy of the quality/scale ladder would drift from the one that has
+// already been tuned against real phone photos.
+import { encodeUnder, fitWithin } from "@/lib/queries/jewelry-similarity";
 import { Badge } from "@/components/ui/badge";
 import { WhatsAppPreview } from "@/components/integrations/whatsapp-preview";
 import { TENANT_NAME } from "@/lib/brand";
@@ -93,6 +97,16 @@ const CATEGORIES = [
 ];
 
 const PLACEHOLDER_RE = /\{\{\s*(\d+)\s*\}\}/g;
+
+/**
+ * Ceilings for a template picture, chosen against Meta's 5 MB cap.
+ *
+ * The margin matters: the server refuses at exactly 5 MB and the multipart
+ * envelope is counted too, so encoding right up to the line would fail for
+ * reasons nobody could see on screen.
+ */
+const TEMPLATE_IMAGE_MAX_SIDE = 2048;
+const TEMPLATE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 
 /** Which placeholders the body uses, in order, deduplicated. */
 function placeholdersIn(text: string): number[] {
@@ -346,10 +360,70 @@ export function TemplateComposer({
     }
   };
 
+  /**
+   * Shrink before uploading, so a phone photo is never refused for its size.
+   *
+   * Meta allows 5 MB on a template image and the server enforces the same, but
+   * a picture straight off a phone or a designer's export is routinely 8–12 MB
+   * — so the person building a broadcast meets "that image is 9.4 MB" and has
+   * to go and resize it somewhere else before they can carry on. The catalogue
+   * already solved this for product photos; the same two primitives do it here.
+   *
+   * 2048px and 4 MB rather than the catalogue's 1600px and 1 MB: this picture
+   * is the advert. It is the thing a customer sees in their WhatsApp, and Meta
+   * re-encodes it again on its way there, so starting from an over-compressed
+   * copy shows. 4 MB leaves headroom under the 5 MB cap for the multipart
+   * envelope without being mean about quality.
+   *
+   * Falls back to the original file if the browser cannot decode it — an
+   * unreadable image should fail at the server with a real message, not here
+   * with a silent substitution.
+   */
+  const shrinkForUpload = async (file: File): Promise<File> => {
+    let bitmap: ImageBitmap;
+    try {
+      bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+    } catch {
+      return file;
+    }
+    try {
+      // Already comfortably inside the cap: leave it exactly as it is. A
+      // re-encode of a small PNG can make it BIGGER, and silently converting a
+      // logo with a transparent background to white-backed JPEG would be a
+      // worse outcome than the upload she was going to get anyway.
+      if (file.size <= TEMPLATE_IMAGE_MAX_BYTES) return file;
+
+      const { width, height } = fitWithin(bitmap.width, bitmap.height, TEMPLATE_IMAGE_MAX_SIDE);
+      const canvas = document.createElement("canvas");
+      const blob = await encodeUnder(async (scale, quality) => {
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        const ctx = canvas.getContext("2d")!;
+        // JPEG has no alpha; without this a transparent PNG turns black.
+        ctx.fillStyle = "#fff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        return new Promise<Blob>((resolve, reject) =>
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error("encode failed"))),
+            "image/jpeg",
+            quality,
+          ),
+        );
+      }, TEMPLATE_IMAGE_MAX_BYTES);
+      const name = file.name.replace(/\.[^.]+$/, "") || "image";
+      return new File([blob], `${name}.jpg`, { type: "image/jpeg" });
+    } catch {
+      return file;
+    } finally {
+      bitmap.close();
+    }
+  };
+
   const pickHeaderImage = async (file?: File) => {
     if (!file) return;
     try {
-      const { handle } = await upload.mutateAsync(file);
+      const { handle } = await upload.mutateAsync(await shrinkForUpload(file));
       setHeaderImage((prev) => {
         if (prev) URL.revokeObjectURL(prev.previewUrl);
         return { handle, previewUrl: URL.createObjectURL(file) };
@@ -362,7 +436,7 @@ export function TemplateComposer({
   const addCard = async (file?: File) => {
     if (!file) return;
     try {
-      const { handle } = await upload.mutateAsync(file);
+      const { handle } = await upload.mutateAsync(await shrinkForUpload(file));
       setCards((prev) => [
         ...prev,
         {
